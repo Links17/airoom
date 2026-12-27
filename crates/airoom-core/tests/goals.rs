@@ -369,3 +369,156 @@ fn missing_flutter_config_is_not_a_pass_after_reopen() {
         assert_eq!(snapshot.checks[0].reason.as_deref(), Some(reason));
     }
 }
+
+mod repairs {
+    use super::*;
+    use airoom_core::db::goals::{repair::Terminal, repair_store::Event, GoalSnapshot};
+
+    fn record(
+        db: &WorkspaceDb,
+        g: &GoalSnapshot,
+        index: usize,
+        outcome: Outcome,
+        digest: &str,
+    ) -> GoalSnapshot {
+        let mut check = evidence(index, outcome);
+        check.digest = digest.repeat(64);
+        db.record_goal_check(&g.id, g.version, g.revision, check)
+            .unwrap()
+    }
+
+    fn start() -> Event {
+        Event::Start { budget: Some(2) }
+    }
+    fn begin(id: &str) -> Event {
+        Event::Begin {
+            attempt: id.into(),
+            candidate: "b".repeat(40),
+        }
+    }
+    fn verify(id: &str) -> Event {
+        Event::Verify { attempt: id.into() }
+    }
+
+    #[test]
+    fn only_current_persisted_failure_can_start_a_repair() {
+        let dir = tempdir().unwrap();
+        let db = open_db(&dir.path().join("workspace.db"));
+        let mut g = db.create_goal(spec(&["compile", "runtime"])).unwrap();
+        g.checks.push(evidence(0, Outcome::Failed));
+        assert!(db.advance_repair(&g, 0, 0, start()).is_err());
+        let failed = record(&db, &g, 0, Outcome::Failed, "c");
+        assert!(db.advance_repair(&g, 0, 0, start()).is_err());
+        assert!(db.advance_repair(&failed, 1, 0, start()).is_err());
+        let passed = record(&db, &failed, 0, Outcome::Passed, "d");
+        assert!(db.advance_repair(&passed, 0, 0, start()).is_err());
+        assert!(db.repair_state(&g.id, 1, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_repair_survives_reopen_and_only_consumes_fresh_matching_checks() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("workspace.db");
+        let db = open_db(&path);
+        let g = db.create_goal(spec(&["compile", "runtime"])).unwrap();
+        let g = record(&db, &g, 0, Outcome::Failed, "c");
+        db.advance_repair(&g, 0, 0, start()).unwrap();
+        assert!(db
+            .advance_repair(
+                &g,
+                0,
+                1,
+                Event::Begin {
+                    attempt: "bad".into(),
+                    candidate: "short".into()
+                }
+            )
+            .is_err());
+        let pending = db.advance_repair(&g, 0, 1, begin("one")).unwrap();
+        assert_eq!(pending.0, 2);
+        drop(db);
+
+        let db = open_db(&path);
+        assert_eq!(db.repair_state(&g.id, 1, 0).unwrap(), Some(pending.clone()));
+        assert!(db.advance_repair(&g, 0, 2, verify("one")).is_err());
+        let g = record(&db, &g, 1, Outcome::Passed, "a");
+        assert!(db.advance_repair(&g, 0, 2, verify("one")).is_err());
+        let mut foreign = evidence(0, Outcome::Passed);
+        foreign.candidate_sha = "e".repeat(40);
+        let g = db.record_goal_check(&g.id, g.version, 1, foreign).unwrap();
+        assert!(db.advance_repair(&g, 0, 2, verify("one")).is_err());
+        let g = record(&db, &g, 0, Outcome::NotRun, "c");
+        assert_eq!(db.advance_repair(&g, 0, 2, verify("one")).unwrap(), pending);
+        let g = record(&db, &g, 0, Outcome::Passed, "d");
+        assert!(db.advance_repair(&g, 0, 2, verify("expired")).is_err());
+        let (seq, done) = db.advance_repair(&g, 0, 2, verify("one")).unwrap();
+        assert_eq!(seq, 3);
+        assert_eq!(done.rounds_used(), 1);
+        assert_eq!(done.terminal(), Some(&Terminal::Accepted));
+        assert_eq!(db.goal_snapshot(&g.id, None).unwrap(), g);
+        assert!(db.advance_repair(&g, 0, seq, start()).is_err());
+        let revised = db.revise_goal(&g.id, g.version, spec(&["new"])).unwrap();
+        assert!(db.advance_repair(&g, 0, seq, begin("two")).is_err());
+        assert!(db
+            .repair_state(&g.id, revised.revision, 0)
+            .unwrap()
+            .is_none());
+        assert_eq!(db.repair_state(&g.id, 1, 0).unwrap(), Some((seq, done)));
+    }
+
+    #[test]
+    fn independent_connections_cannot_double_spend_or_reset_budget() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("workspace.db");
+        let db = open_db(&path);
+        let other = open_db(&path);
+        let g = db.create_goal(spec(&["compile", "runtime"])).unwrap();
+        let g = record(&db, &g, 0, Outcome::Failed, "c");
+        let g = record(&db, &g, 1, Outcome::Failed, "e");
+        db.advance_repair(&g, 0, 0, start()).unwrap();
+        assert!(other.advance_repair(&g, 0, 0, start()).is_err());
+        other.advance_repair(&g, 1, 0, start()).unwrap();
+        other.advance_repair(&g, 1, 1, begin("alpha")).unwrap();
+        db.advance_repair(&g, 0, 1, begin("one")).unwrap();
+        assert!(other.advance_repair(&g, 0, 1, begin("two")).is_err());
+        let g = record(&db, &g, 0, Outcome::Failed, "d");
+        let (_, l) = other.advance_repair(&g, 0, 2, verify("one")).unwrap();
+        assert_eq!(l.remaining(), 1);
+        assert!(db.advance_repair(&g, 0, 2, verify("one")).is_err());
+        let g = record(&other, &g, 1, Outcome::Failed, "E");
+        let (_, l) = db.advance_repair(&g, 1, 2, verify("alpha")).unwrap();
+        assert_eq!(l.terminal(), Some(&Terminal::RepeatedFailure));
+        db.advance_repair(&g, 0, 3, begin("two")).unwrap();
+        let g = record(&db, &g, 0, Outcome::Failed, "f");
+        assert!(db.advance_repair(&g, 0, 4, verify("one")).is_err());
+        db.advance_repair(&g, 0, 4, verify("two")).unwrap();
+        drop(db);
+        drop(other);
+        let db = open_db(&path);
+        let (seq, l) = db.repair_state(&g.id, 1, 0).unwrap().unwrap();
+        assert_eq!(seq, 5);
+        assert_eq!(l.remaining(), 0);
+        assert_eq!(l.terminal(), Some(&Terminal::Exhausted));
+        assert!(db.advance_repair(&g, 0, seq, begin("three")).is_err());
+        assert!(db.advance_repair(&g, 0, 0, start()).is_err());
+    }
+
+    #[test]
+    fn conflicting_checks_for_one_attempt_cannot_turn_failure_into_acceptance() {
+        let dir = tempdir().unwrap();
+        let db = open_db(&dir.path().join("workspace.db"));
+        let g = db.create_goal(spec(&["runtime"])).unwrap();
+        let g = record(&db, &g, 0, Outcome::Failed, "c");
+        db.advance_repair(&g, 0, 0, start()).unwrap();
+        let pending = db.advance_repair(&g, 0, 1, begin("one")).unwrap();
+        let g = record(&db, &g, 0, Outcome::Failed, "c");
+        let g = record(&db, &g, 0, Outcome::Passed, "d");
+        assert!(db.advance_repair(&g, 0, 2, verify("one")).is_err());
+        assert_eq!(db.repair_state(&g.id, 1, 0).unwrap(), Some(pending));
+    }
+}
+
+#[path = "goals/decisions.rs"]
+mod decisions;
+#[path = "goals/planning.rs"]
+mod planning;

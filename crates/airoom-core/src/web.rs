@@ -739,6 +739,11 @@ async fn dispatch_api(
             runtime.save_global_config(cfg)?;
             Ok((200, json!({ "ok": true })))
         }
+        ("GET", [a, b, ws_id, d])
+            if a == "api" && b == "workspaces" && d == "goal_progress" =>
+        {
+            Ok((200, serde_json::to_value(runtime.goal_progress(ws_id)?)?))
+        }
         ("GET", [a, b, ws_id, d, room_id, f])
             if a == "api" && b == "workspaces" && d == "rooms" && f == "bmad" =>
         {
@@ -1380,3 +1385,7 @@ async fn write_response(
     stream.flush().await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "web_goal_progress_test.rs"]
+mod goal_progress_test;

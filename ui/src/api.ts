@@ -1,3 +1,4 @@
+import type { GoalProgress } from './goalProgress';
 import { desktop, listenSsh, sshRequest, sshWindow, type SshConnection } from './ssh';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -351,6 +352,11 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(config),
         }),
+
+  goalProgress: (workspaceId: string) =>
+    isTauriEnv()
+      ? invoke<GoalProgress[]>('goal_progress', { workspaceId })
+      : apiFetch<GoalProgress[]>(`/api/workspaces/${encodeURIComponent(workspaceId)}/goal_progress`),
 
   activeBmadUpdates: () =>
     isTauriEnv()

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FolderPlus, Server, Languages, Palette, Settings, Trash2 } from 'lucide-react';
+import { FolderPlus, Target, Server, Languages, Palette, Settings, Trash2 } from 'lucide-react';
 import { getLocale, getT, type Lang } from '../i18n';
+import { GoalProgressDialog } from './GoalProgressDialog';
 import type { WorkspaceInfo } from '../types';
 
 export const WORKSPACE_PALETTE = [
@@ -49,6 +50,11 @@ export const WorkspaceRail: React.FC<WorkspaceRailProps> = ({
   onOpenSettings,
 }) => {
   const t = getT(lang);
+  const [progressId, setProgressId] = useState<string | null>(null);
+  const active = workspaces.find(ws => ws.id === activeWorkspaceId);
+  const zh = getLocale(lang).code === 'zh-CN';
+  const goalLabel = zh ? '目标进度' : 'Goal progress';
+  useEffect(() => { setProgressId(null); }, [active?.id]);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropIndex, setDropIndex] = useState<number | null>(null);
   const itemRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -273,6 +279,28 @@ export const WorkspaceRail: React.FC<WorkspaceRailProps> = ({
           </button>
         )}
       </div>
+
+      {active && (
+        <button
+          type="button"
+          onClick={() => setProgressId(active.id)}
+          aria-label={goalLabel}
+          aria-haspopup="dialog"
+          title={goalLabel}
+          className="w-10 h-9 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white flex items-center justify-center border border-slate-800 cursor-pointer"
+        >
+          <Target className="w-4 h-4" />
+        </button>
+      )}
+      {active && active.id === progressId && (
+        <GoalProgressDialog
+          key={active.id}
+          workspaceId={active.id}
+          workspaceName={active.name}
+          zh={zh}
+          onClose={() => setProgressId(null)}
+        />
+      )}
 
       <button
         type="button"

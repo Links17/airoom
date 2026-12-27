@@ -954,6 +954,18 @@ impl AppRuntime {
         Ok(updates)
     }
 
+    /// This read never loads the workspace orchestrator or migrates a database.
+    pub fn goal_progress(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<crate::db::goals::progress::Progress>> {
+        let info = self.config_store.read_workspace_registry()?
+            .into_iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| AiRoomError::NotFound(format!("Workspace {workspace_id}")))?;
+        crate::db::goals::progress::read(&ConfigStore::workspace_db_path(&info.path))
+    }
+
     pub fn bmad_tasks(&self, workspace_id: &str, room_id: &str) -> Result<Vec<crate::bmad::Task>> {
         self.get_or_load_workspace(workspace_id)?.orchestrator.bmad_tasks(room_id)
     }

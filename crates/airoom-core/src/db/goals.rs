@@ -1,3 +1,5 @@
+pub mod leases;
+
 use std::sync::MutexGuard;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -44,6 +46,7 @@ pub struct GoalSnapshot {
 }
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
+    leases::migrate(conn)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS goals (
             id TEXT PRIMARY KEY,

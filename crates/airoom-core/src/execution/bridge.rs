@@ -54,6 +54,18 @@ impl CliBridge {
         })
     }
 
+    /// Supervisor entry point. Never retry generation on a journal error.
+    pub async fn execute_recorded(
+        &self,
+        db: &crate::db::WorkspaceDb,
+        goal: &crate::db::goals::GoalSnapshot,
+        attempt: Attempt,
+        approved_input: &str,
+        cancel: &CancellationToken,
+    ) -> crate::error::Result<Receipt> {
+        super::run_recorded(db, goal, &Transport(self), attempt, approved_input, cancel).await
+    }
+
     /// A caller cannot invoke the private generation transport directly.
     pub async fn execute(
         &self,

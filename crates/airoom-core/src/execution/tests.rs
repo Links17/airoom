@@ -56,6 +56,7 @@ fn route(model: &str) -> Route {
 }
 fn attempt(model: &str) -> Attempt {
     Attempt {
+        goal: None,
         id: "a".into(),
         project: "proj".into(),
         version: 1,

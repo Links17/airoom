@@ -4,9 +4,10 @@ pub mod bridge;
 
 use crate::models::TokenUsage;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
     Plan,
     Architecture,
@@ -15,14 +16,14 @@ pub enum Operation {
     Review,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
     pub provider: String,
     pub model: String,
     pub profile: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Failure {
     Unauthorized,
     UnknownRoute,
@@ -39,6 +40,7 @@ pub enum Failure {
 
 #[derive(Debug)]
 pub struct Attempt {
+    goal: Option<(String, i64)>,
     id: String,
     project: String,
     version: u64,
@@ -124,6 +126,19 @@ impl Route {
 }
 
 impl Policy {
+    /// Bind the trusted assignment to an immutable goal revision at issuance.
+    pub fn pin_goal(
+        &self,
+        goal: &crate::db::goals::GoalSnapshot,
+        project: &str,
+        grant: Operation,
+        requested: Operation,
+    ) -> Result<Attempt, Failure> {
+        let mut attempt = self.pin(project, grant, requested)?;
+        attempt.goal = Some((goal.id.clone(), goal.revision));
+        Ok(attempt)
+    }
+
     /// Construct only from supervisor configuration, never from room text.
     pub fn new(project: String, version: u64, routes: Routes) -> Result<Self, Failure> {
         if !identifier(&project) || version == 0 {
@@ -174,6 +189,7 @@ impl Policy {
             Operation::Review => &self.routes.review,
         };
         Ok(Attempt {
+            goal: None,
             id: uuid::Uuid::new_v4().to_string(),
             project: self.project.clone(),
             version: self.version,
@@ -184,6 +200,9 @@ impl Policy {
 }
 
 impl Attempt {
+    pub fn goal_revision(&self) -> Option<(&str, i64)> {
+        self.goal.as_ref().map(|(id, rev)| (id.as_str(), *rev))
+    }
     pub fn trace_id(&self) -> &str {
         &self.id
     }
@@ -265,6 +284,27 @@ async fn generate_with_cancel(
         _ = cancel.cancelled() => Err(Failure::Cancelled),
         result = transport.generate(attempt, approved_input, cancel) => result,
     }
+}
+
+/// Save the pin before allowing any provider call. A dropped future can
+/// leave a pending pin for reconciliation. A completion never marks a goal
+/// as passed and is kept with its original revision, even after a revision.
+pub async fn run_recorded(
+    db: &crate::db::WorkspaceDb,
+    goal: &crate::db::goals::GoalSnapshot,
+    transport: &dyn TextTransport,
+    attempt: Attempt,
+    approved_input: &str,
+    cancel: &CancellationToken,
+) -> crate::error::Result<Receipt> {
+    db.start_goal_attempt(goal, &attempt)?;
+    let receipt = run(transport, attempt, approved_input, cancel).await;
+    if !db.finish_goal_attempt(&receipt)? {
+        return Err(crate::error::AiRoomError::InvalidInput(
+            "goal revision changed during execution; receipt archived".into(),
+        ));
+    }
+    Ok(receipt)
 }
 
 pub async fn run(

@@ -4,7 +4,7 @@ This library boundary is separate from chat and BMAD. It returns proposal text t
 
 ## Pin an attempt
 
-The supervisor reads a project policy and chooses the assigned operation from trusted state. Requesting an operation through a message does not grant it. Pass the assignment and the requested operation separately to `Policy::pin`. The policy owns five explicit routes for planning, architecture, implementation, critique and formal review. All identifiers must be public names. Never put credentials, account details or configuration contents in the profile field.
+The supervisor reads a project policy and chooses the assigned operation from trusted state. Requesting an operation through a message does not grant it. Pass the assignment and requested operation separately to `Policy::pin_goal` with the current goal snapshot. Use `Policy::pin` only for unrecorded transport checks. The policy owns five explicit routes for planning, architecture, implementation, critique and formal review. All identifiers must be public names. Never put credentials, account details or configuration contents in the profile field.
 
 For example a team could configure Codex 6.3 Astra for planning and architecture, Claude for implementation, and separately chosen routes for critique and formal review. This is an example policy only. Availability and canonical backend IDs must come from the configured adapter. A new policy revision creates a new attempt. An existing attempt keeps its original project, revision, operation, trace ID and requested route.
 
@@ -13,7 +13,7 @@ For example a team could configure Codex 6.3 Astra for planning and architecture
 1. Report the actual backend, model and public profile identifier. Use an absent observation when unverified. A CLI name, quota, configured alias or model-authored reply is insufficient evidence.
 2. Probe with synthetic input. The probe receives only a trace ID and a route. It has no project ID, source text or tools. One transient probe failure permits one retry with the same pin. Authentication, quota and missing-model errors stop immediately.
 3. Provide only the approved text to generation after successful admission. The host must use a trusted adapter that disables tools and MCP access and stops outstanding work on cancellation. Advertising either capability or a simulated backend blocks admission. A mismatch on the actual answer discards the output and retains the reported usage.
-4. Record the requested route and the probe and answer observations separately. A failed generation cannot borrow the probe identity. Use the typed failure diagnostic without provider stderr. Receipts live in memory until the supervisor persists them.
+4. Record the requested route and the probe and answer observations separately. A failed generation cannot borrow the probe identity. Use the typed failure diagnostic without provider stderr. Use the recorded entry points for supervised work.
 5. Treat every accepted response as untrusted text. Route validation does not grant permission to write a file, execute a command or accept a delivery.
 
 ## Local verification
@@ -61,3 +61,14 @@ The generation phase uses `generate` in both messages. Its request adds an `inpu
 For a typed provider failure, return the same version, phase and trace with a status of `authentication`, `model_unavailable`, `quota` or `transient`. A correlated failure can still be recognized after an early stdin close or nonzero exit. Success requires a complete request write and a successful exit. Never return provider diagnostics or raw model errors. The bridge discards stderr. It requests termination of its direct child on cancellation or timeout. The adapter must not detach descendants.
 
 Run `cargo test --locked -p airoom-core --lib execution::bridge` on Unix for disposable subprocess tests. They exercise the bridge with synthetic responses and do not verify any vendor CLI or account.
+
+
+## Attempt history
+
+Use `execution::run_recorded` or `CliBridge::execute_recorded` for a goal. Both persist the pinned trace, public project name, policy version, requested operation and requested route before probing. An unbound assignment or a stale snapshot fails before any adapter call. SQLite transactions do not stay open during execution.
+
+`WorkspaceDb::goal_attempts` lists one revision in start order. Missing completion means the supervisor must reconcile the attempt. It does not authorize retrying a provider call. Each trace accepts at most one completion. Historical results remain attached to their original revision. If a revision changes during the call, the journal retains the result and the recorded entry point withholds the stale response. The supervisor still needs to recheck eligibility before applying a proposed edit.
+
+The journal records timestamps, probe count, typed failure and numeric usage. Matching routes refer to the requested public identifiers. Mismatches record which fields differed, without storing unexpected provider strings. No input, generated answer or process diagnostics enter the journal. Keep arbitrary profile values and credentials out of trusted policy identifiers. A transport success does not satisfy a goal criterion or grant delivery approval.
+
+Run `cargo test --locked -p airoom-core --lib db::goals::attempts` to verify history isolation, redaction and recovery of pending pins.

@@ -28,8 +28,8 @@ else
 fi
 "#;
 
-fn test_attempt() -> crate::execution::Attempt {
-    use crate::execution::{Operation, Policy, Route, Routes};
+fn test_policy() -> crate::execution::Policy {
+    use crate::execution::{Policy, Route, Routes};
     let route = |name: &str| Route {
         provider: "fixture".into(),
         model: name.into(),
@@ -48,6 +48,11 @@ fn test_attempt() -> crate::execution::Attempt {
     )
     .unwrap();
     policy
+}
+
+fn test_attempt() -> crate::execution::Attempt {
+    use crate::execution::Operation;
+    test_policy()
         .pin(
             "PRIVATE_PROJECT",
             Operation::Implement,
@@ -302,4 +307,51 @@ async fn typed_failure_survives_nonzero_exit_but_success_does_not() {
         assert_eq!(receipt.text(), Err(reason));
         assert!(!dir.path().join("seen-generate").exists());
     }
+}
+
+#[tokio::test]
+async fn recorded_cli_reopens_with_usage_but_no_delivery_credit() {
+    use crate::db::{
+        goals::{attempts::Observed, GoalSpec},
+        WorkspaceDb,
+    };
+    use crate::models::GlobalConfig;
+    let (dir, script) = fixture("success");
+    let db_path = dir.path().join("fixture.db");
+    let open =
+        || WorkspaceDb::open(&db_path, &GlobalConfig::default().agent_templates, 4, "en").unwrap();
+    let db = open();
+    let goal = db
+        .create_goal(GoalSpec {
+            title: "journal".into(),
+            baseline_commit: "b".repeat(40),
+            allowed_scope: vec!["src".into()],
+            delivery_boundary: "local".into(),
+            criteria: vec!["independent test".into()],
+        })
+        .unwrap();
+    use crate::execution::Operation;
+    let a = test_policy()
+        .pin_goal(
+            &goal,
+            "PRIVATE_PROJECT",
+            Operation::Implement,
+            Operation::Implement,
+        )
+        .unwrap();
+    let trace = a.trace_id().to_string();
+    let receipt = bridge(&script)
+        .execute_recorded(&db, &goal, a, "PRIVATE_PROJECT", &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(receipt.text(), Ok("answer"));
+    drop(db);
+    let db = open();
+    let records = db.goal_attempts(&goal.id, goal.revision).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].pin.trace, trace);
+    let result = records[0].completion.as_ref().unwrap();
+    assert_eq!(result.observed, Observed::Matched);
+    assert_eq!(result.usage.as_ref().unwrap().total_tokens, 9);
+    assert_eq!(db.goal_snapshot(&goal.id, None).unwrap(), goal);
 }

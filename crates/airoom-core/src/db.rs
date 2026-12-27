@@ -1,3 +1,5 @@
+pub mod goals;
+
 use crate::error::{AiRoomError, Result};
 use crate::models::{
     Agent, AgentGroup, AgentTemplate, AgentTurnTrace, ApprovalRequest, ApprovalStatus, Attachment,
@@ -309,6 +311,8 @@ impl WorkspaceDb {
             );
             ",
         )?;
+
+        goals::migrate(&conn)?;
 
         let _ = conn.execute(
             "ALTER TABLE agents ADD COLUMN extra_cli_args TEXT NOT NULL DEFAULT ''",

@@ -1,3 +1,4 @@
+pub mod attempts;
 pub mod leases;
 pub mod reports;
 pub mod worktrees;
@@ -79,7 +80,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
                 REFERENCES goal_revisions(goal_id, revision) ON DELETE CASCADE
         );",
     )?;
-    Ok(())
+    attempts::migrate(conn)
 }
 
 fn non_empty(value: &str) -> bool {

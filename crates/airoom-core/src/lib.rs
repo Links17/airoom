@@ -3,6 +3,7 @@ pub mod cli_protocols;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod execution;
 pub mod feishu;
 pub mod git;
 pub mod plugins;

@@ -1,6 +1,8 @@
 //! The supervisor supplies trusted repository paths, confirms worker exit,
 //! preserves the checkpoint and obtains independent review of its digest.
 //! Capabilities concern storage only. They grant no process permissions.
+pub mod text_patch;
+
 use super::{
     checked_path, checkout, common_dir, ensure_commit, git, leases, patch, validate_sha, Lease,
     ObservedLease,

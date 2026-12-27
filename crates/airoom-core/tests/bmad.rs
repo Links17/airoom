@@ -1373,3 +1373,79 @@ async fn saved_business_and_product_positions_survive_restart_and_template_creat
 }
 
 mod support;
+
+#[tokio::test(flavor = "current_thread")]
+async fn message_interrupts_only_the_addressed_bmad_room() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConfigStore::with_global_dir(temp.path().join("config")).unwrap();
+    let runtime = AppRuntime::with_config_store(store).unwrap();
+    let snapshot = runtime.open_workspace(temp.path()).unwrap();
+    let ws = &snapshot.workspace.id;
+    let first = snapshot
+        .rooms
+        .iter()
+        .find(|r| r.kind == RoomKind::Group)
+        .unwrap();
+    let second = runtime
+        .create_room(
+            ws,
+            airoom_core::models::CreateRoomInput {
+                name: "second group".into(),
+                topic: String::new(),
+                member_ids: first.member_ids.clone(),
+                routing_mode: airoom_core::models::RoutingMode::MentionsOnly,
+                max_auto_turns: None,
+                create_worktree: false,
+                worktree_branch: None,
+            },
+        )
+        .unwrap();
+    let ids = [first.id.clone(), second.id];
+    let mut ready = Vec::new();
+    for id in &ids {
+        let mut input = spec(&first.member_ids[0]);
+        input.members = first.member_ids.clone();
+        input.members.insert(0, first.member_ids[0].clone());
+        let draft = Task::new(id, input);
+        runtime
+            .bmad_command(
+                ws,
+                id,
+                command(
+                    &draft,
+                    Action::Create {
+                        spec: draft.spec.clone(),
+                    },
+                ),
+            )
+            .unwrap();
+        let task = wait_for(&runtime, ws, id, Status::Ready).await;
+        assert_ne!(task.id, draft.id);
+        ready.push(task);
+    }
+    assert!(runtime
+        .bmad_command(ws, &ids[1], command(&ready[0], Action::Start))
+        .is_err());
+    for task in &ready {
+        runtime
+            .bmad_command(ws, &task.room_id, command(task, Action::Start))
+            .unwrap();
+    }
+    runtime
+        .send_message(ws, &first.id, "manual interruption", None)
+        .await
+        .unwrap();
+    wait_for(&runtime, ws, &ids[0], Status::Paused).await;
+    let confirmed = wait_for(&runtime, ws, &ids[1], Status::Confirm).await;
+    assert!(runtime
+        .bmad_command(ws, &ids[0], command(&ready[0], Action::Start))
+        .is_err());
+    assert_eq!(
+        runtime.bmad_tasks(ws, &ids[0]).unwrap()[0].status,
+        Status::Paused
+    );
+    let second_task = runtime.bmad_tasks(ws, &ids[1]).unwrap().remove(0);
+    assert_eq!(second_task.id, confirmed.id);
+    assert_eq!(second_task.version, confirmed.version);
+    assert_eq!(second_task.status, Status::Confirm);
+}

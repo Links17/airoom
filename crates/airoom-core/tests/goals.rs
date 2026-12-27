@@ -517,3 +517,8 @@ mod repairs {
         assert_eq!(db.repair_state(&g.id, 1, 0).unwrap(), Some(pending));
     }
 }
+
+#[path = "goals/decisions.rs"]
+mod decisions;
+#[path = "goals/planning.rs"]
+mod planning;

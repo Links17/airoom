@@ -36,7 +36,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 // The window is an offset into the append-only, revision-scoped goal_checks.
-fn load(
+pub(super) fn load(
     conn: &Connection,
     id: &str,
     revision: i64,
@@ -123,27 +123,7 @@ impl WorkspaceDb {
                 let (_, check) = latest
                     .filter(|(i, _)| *i >= count)
                     .ok_or_else(|| invalid("no fresh check after begin"))?;
-                // A later check may retry NotRun, but must never hide a
-                // different completed result for this same candidate.
-                if current.checks[count..].iter().any(|prior| {
-                    prior.criterion == criterion
-                        && prior
-                            .candidate_sha
-                            .eq_ignore_ascii_case(&check.candidate_sha)
-                        && prior.outcome != Outcome::NotRun
-                        && (prior.outcome != check.outcome
-                            || !prior.digest.eq_ignore_ascii_case(&check.digest))
-                }) {
-                    return Err(invalid("conflicting repair checks for one attempt"));
-                }
-                ledger
-                    .verify(
-                        &attempt,
-                        &check.candidate_sha.to_ascii_lowercase(),
-                        &check.digest.to_ascii_lowercase(),
-                        check.outcome.clone(),
-                    )
-                    .map_err(repair_err)?;
+                verify_result(&current, count, &mut ledger, &attempt, check)?;
                 if check.outcome == Outcome::NotRun {
                     return Ok((seq, ledger));
                 }
@@ -172,4 +152,36 @@ impl WorkspaceDb {
         tx.commit()?;
         Ok((seq, ledger))
     }
+}
+
+// Run on a clone during planning, then on the current row under the settlement
+// transaction. Impossible settlements must not create an endless retry loop.
+pub(super) fn verify_result(
+    current: &GoalSnapshot,
+    count: usize,
+    ledger: &mut RepairLedger,
+    attempt: &str,
+    check: &super::Evidence,
+) -> Result<()> {
+    // A later check may retry NotRun, but must never hide a
+    // different completed result for this same candidate.
+    if current.checks[count..].iter().any(|prior| {
+        prior.criterion == check.criterion
+            && prior
+                .candidate_sha
+                .eq_ignore_ascii_case(&check.candidate_sha)
+            && prior.outcome != Outcome::NotRun
+            && (prior.outcome != check.outcome || !prior.digest.eq_ignore_ascii_case(&check.digest))
+    }) {
+        return Err(invalid("conflicting repair checks for one attempt"));
+    }
+    ledger
+        .verify(
+            attempt,
+            &check.candidate_sha.to_ascii_lowercase(),
+            &check.digest.to_ascii_lowercase(),
+            check.outcome.clone(),
+        )
+        .map_err(repair_err)?;
+    Ok(())
 }

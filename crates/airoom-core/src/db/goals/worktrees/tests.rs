@@ -429,3 +429,5 @@ fn gitlinks_are_not_representable_as_a_flat_checkpoint() {
 }
 
 mod proposals;
+
+mod supervision;

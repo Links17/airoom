@@ -1,5 +1,7 @@
 pub mod attempts;
+pub mod decisions;
 pub mod leases;
+pub mod plan;
 pub mod repair;
 pub mod repair_store;
 pub mod reports;
@@ -82,6 +84,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
                 REFERENCES goal_revisions(goal_id, revision) ON DELETE CASCADE
         );",
     )?;
+    decisions::migrate(conn)?;
     repair_store::migrate(conn)?;
     attempts::migrate(conn)
 }

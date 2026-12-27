@@ -1,4 +1,6 @@
+pub mod leases;
 pub mod reports;
+pub mod worktrees;
 
 use std::sync::MutexGuard;
 
@@ -48,6 +50,7 @@ pub struct GoalSnapshot {
 }
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
+    leases::migrate(conn)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS goals (
             id TEXT PRIMARY KEY,

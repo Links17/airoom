@@ -118,6 +118,7 @@ pub(super) fn insert_attempt(
     if version != goal.version || revision != goal.revision {
         return Err(stale_goal());
     }
+    super::supervision::running(tx, &goal.id, goal.revision)?;
     if attempt.operation() == Operation::Implement {
         if super::recovery::unresolved(tx, &goal.id)?.is_some() {
             return Err(AiRoomError::InvalidInput(
@@ -203,9 +204,12 @@ impl WorkspaceDb {
                 "attempt already completed".into(),
             ));
         }
+        super::supervision::returned(&tx, &pin.trace, receipt.text().is_ok())?;
         let (_, current) = current_version(&tx, &goal_id)?;
+        let active = super::supervision::settings(&tx, &goal_id, revision)?.control
+            == super::supervision::Control::Running;
         tx.commit()?;
-        Ok(current == revision)
+        Ok(current == revision && active)
     }
 
     pub fn goal_attempts(&self, goal_id: &str, revision: i64) -> Result<Vec<RecordedAttempt>> {

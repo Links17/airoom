@@ -52,6 +52,7 @@ impl WorkspaceDb {
         let intent = Intent::new(trace, Kind::Repair, lease, &expected)?;
         let mut conn = self.goals_mutex()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::super::supervision::accepted(&tx, trace)?;
         if current_path(&tx, &intent)? != path {
             return Err(invalid("repair path changed"));
         }

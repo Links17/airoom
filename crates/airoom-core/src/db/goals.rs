@@ -7,6 +7,7 @@ pub mod repair;
 pub mod repair_store;
 pub mod reports;
 pub mod residents;
+pub mod supervision;
 pub mod worktrees;
 
 use std::sync::MutexGuard;
@@ -90,7 +91,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     repair_store::migrate(conn)?;
     attempts::migrate(conn)?;
     residents::migrate(conn)?;
-    recovery::migrate(conn)
+    recovery::migrate(conn)?;
+    supervision::migrate(conn)
 }
 
 fn non_empty(value: &str) -> bool {

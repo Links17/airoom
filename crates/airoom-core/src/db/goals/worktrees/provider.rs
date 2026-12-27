@@ -1,6 +1,7 @@
 //! The supervisor supplies trusted repository paths, confirms worker exit,
 //! preserves the checkpoint and obtains independent review of its digest.
 //! Capabilities concern storage only. They grant no process permissions.
+mod durable;
 pub mod text_patch;
 
 use super::{
@@ -41,7 +42,7 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    fn new(source: &Lease, bytes: Vec<u8>) -> Self {
+    pub(in crate::db::goals) fn new(source: &Lease, bytes: Vec<u8>) -> Self {
         let id = &source.identity;
         let mut hash = Sha256::new();
         hash.update(b"airoom/workspace-checkpoint/v1");
@@ -266,4 +267,20 @@ impl WorkspaceProvider for GitProvider<'_> {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// An operation ID addresses one immutable artifact and at most one fresh
+/// restore. An uncertain write must be inspected on retry, never replayed.
+pub trait DurableProvider: WorkspaceProvider {
+    fn validate_restore(&self, lease: &Lease, expected: &Checkpoint) -> Result<()> {
+        self.validate(lease)?;
+        if self.inspect(lease)? != expected.diff() {
+            return Err(denied("restored working files changed"));
+        }
+        self.validate(lease)?;
+        Ok(())
+    }
+    fn lookup(&self, op: &str) -> Result<Option<Checkpoint>>;
+    fn save_once(&self, op: &str, source: &Lease, expected: &str) -> Result<Checkpoint>;
+    fn restore_once(&self, op: &str, cp: &Checkpoint, output: &str, owner: &str) -> Result<Lease>;
 }

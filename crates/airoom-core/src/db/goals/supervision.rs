@@ -162,6 +162,7 @@ pub(super) fn rejected(conn: &Connection, trace: &str) -> Result<bool> {
 }
 
 pub(super) fn accepted(conn: &Connection, trace: &str) -> Result<()> {
+    super::recovery::checkpoint_ready(conn, trace)?;
     allow_trace(conn, trace)?;
     if store::load(conn, trace)?.and_then(|d| d.decision) != Some(Decision::Accepted) {
         return Err(invalid(

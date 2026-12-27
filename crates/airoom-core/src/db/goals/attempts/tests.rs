@@ -293,3 +293,5 @@ fn earlier_assignment_cannot_be_rebound_to_new_revision() {
 mod residents;
 
 mod recovery;
+
+mod checkpoints;

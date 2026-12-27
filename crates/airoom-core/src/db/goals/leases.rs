@@ -1,7 +1,7 @@
 use crate::error::{AiRoomError, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceIdentity {
     pub provider: String,
     /// Globally unique workspace instance ID within this database.
@@ -13,7 +13,7 @@ pub struct WorkspaceIdentity {
     pub expected_head: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Lease {
     pub output: String,
     pub identity: WorkspaceIdentity,
@@ -38,7 +38,16 @@ pub struct ReleaseEvidence {
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS goal_leases (
+        "CREATE TABLE IF NOT EXISTS workspace_artifacts (
+            operation TEXT PRIMARY KEY NOT NULL, source_json TEXT NOT NULL,
+            digest TEXT NOT NULL, patch BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS workspace_restores (
+            operation TEXT PRIMARY KEY NOT NULL REFERENCES workspace_artifacts(operation),
+            output TEXT NOT NULL, owner TEXT NOT NULL, target_json TEXT,
+            applying INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS goal_leases (
             output TEXT PRIMARY KEY,
             provider TEXT NOT NULL,
             workspace_id TEXT NOT NULL,

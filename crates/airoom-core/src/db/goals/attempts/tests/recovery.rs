@@ -5,7 +5,7 @@ use crate::db::goals::{
 };
 use std::collections::HashMap;
 
-fn fake_lease(goal: &GoalSnapshot) -> Lease {
+pub(super) fn fake_lease(goal: &GoalSnapshot) -> Lease {
     Lease {
         output: "result".into(),
         generation: 1,

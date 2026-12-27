@@ -1,5 +1,6 @@
 pub mod leases;
 pub mod reports;
+pub mod worktrees;
 
 use std::sync::MutexGuard;
 

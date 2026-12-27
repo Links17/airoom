@@ -29,7 +29,7 @@ fn fixture() -> (tempfile::TempDir, WorkspaceDb, GoalSnapshot) {
     (dir, db, goal)
 }
 
-fn attempt(goal: &GoalSnapshot, version: u64) -> Attempt {
+fn policy(version: u64) -> Policy {
     let route = |model: &str| Route {
         provider: "fixture".into(),
         model: model.into(),
@@ -47,13 +47,17 @@ fn attempt(goal: &GoalSnapshot, version: u64) -> Attempt {
         },
     )
     .unwrap()
-    .pin_goal(
-        goal,
-        "fixture-project",
-        Operation::Implement,
-        Operation::Implement,
-    )
-    .unwrap()
+}
+
+fn attempt(goal: &GoalSnapshot, version: u64) -> Attempt {
+    policy(version)
+        .pin_goal(
+            goal,
+            "fixture-project",
+            Operation::Implement,
+            Operation::Implement,
+        )
+        .unwrap()
 }
 
 #[test]
@@ -285,3 +289,5 @@ fn earlier_assignment_cannot_be_rebound_to_new_revision() {
     let revised = db.revise_goal(&goal.id, goal.version, spec).unwrap();
     assert!(db.start_goal_attempt(&revised, &a).is_err());
 }
+
+mod residents;

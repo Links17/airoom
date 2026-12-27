@@ -82,14 +82,36 @@ impl WorkspaceDb {
     ) -> Result<(i64, RepairLedger)> {
         let mut guard = self.goals_mutex()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = load_snapshot(&tx, &goal.id, None)?;
+        if matches!(event, Event::Begin { .. })
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM resident_writers WHERE goal_id=?1 AND revision=?2)",
+                params![goal.id, goal.revision],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(invalid("resident repair requires a pinned handoff"));
+        }
+        let result = Self::advance_in(&tx, goal, criterion, expected_seq, event)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    // A resident pin and the corresponding repair attempt must commit together.
+    pub(super) fn advance_in(
+        tx: &rusqlite::Transaction<'_>,
+        goal: &GoalSnapshot,
+        criterion: usize,
+        expected_seq: i64,
+        event: Event,
+    ) -> Result<(i64, RepairLedger)> {
+        let current = load_snapshot(tx, &goal.id, None)?;
         if current.version != goal.version || current.revision != goal.revision {
             return Err(stale_goal());
         }
         if criterion >= current.spec.criteria.len() {
             return Err(invalid("criterion out of range"));
         }
-        let stored = load(&tx, &goal.id, goal.revision, criterion)?;
+        let stored = load(tx, &goal.id, goal.revision, criterion)?;
         if stored.as_ref().map_or(0, |row| row.0) != expected_seq {
             return Err(invalid("stale repair sequence"));
         }
@@ -149,7 +171,6 @@ impl WorkspaceDb {
                 current.checks.len()
             ],
         )?;
-        tx.commit()?;
         Ok((seq, ledger))
     }
 }

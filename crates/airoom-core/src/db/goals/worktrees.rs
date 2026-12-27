@@ -250,5 +250,83 @@ where
         .map_err(|_| AiRoomError::Other("git output is not UTF-8".into()))
 }
 
+/// Observe a trusted local verification checkout, never a path supplied
+/// by a resident. Require a clean commit descending from the goal baseline.
+pub(super) fn review_head(path: &Path, baseline: &str) -> Result<String> {
+    let baseline = validate_sha(baseline)?;
+    let repo = path.canonicalize()?;
+    let top = PathBuf::from(git(&repo, ["rev-parse", "--show-toplevel"])?).canonicalize()?;
+    if top != repo
+        || !git(
+            &repo,
+            [
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ],
+        )?
+        .is_empty()
+    {
+        return Err(AiRoomError::Permission(
+            "verification checkout is not clean".into(),
+        ));
+    }
+    let head = git(&repo, ["rev-parse", "--verify", "HEAD"])?;
+    ensure_commit(&repo, &head)?;
+    if head == baseline || git(&repo, ["merge-base", &baseline, &head])? != baseline {
+        return Err(AiRoomError::Permission(
+            "verification needs a new descendant of the baseline".into(),
+        ));
+    }
+    Ok(head)
+}
+
+/// Compare immutable Git objects, never checkout text transformed by filters.
+/// The initial repair adapter supports a single reviewed text-file change.
+pub(super) fn verify_repair_tree(
+    repo: &Path,
+    baseline: &str,
+    head: &str,
+    path: &str,
+    expected: &[u8],
+) -> Result<()> {
+    let mismatch =
+        || AiRoomError::Permission("repair commit differs from the reviewed patch".into());
+    let parents = git(repo, ["rev-list", "--parents", "-n", "1", head])?;
+    let changed = git(
+        repo,
+        [
+            "diff-tree",
+            "--no-commit-id",
+            "--no-renames",
+            "--name-only",
+            "-r",
+            "-z",
+            baseline,
+            head,
+        ],
+    )?;
+    if parents != format!("{head} {baseline}") || changed != format!("{path}\0") {
+        return Err(mismatch());
+    }
+    let entry = |sha: &str| git(repo, ["--literal-pathspecs", "ls-tree", sha, "--", path]);
+    let before = entry(baseline)?;
+    let after = entry(head)?;
+    let mode = after.split_whitespace().next().ok_or_else(mismatch)?;
+    if !matches!(mode, "100644" | "100755") || before.split_whitespace().next() != Some(mode) {
+        return Err(mismatch());
+    }
+    let blob = after.split_whitespace().nth(2).ok_or_else(mismatch)?;
+    if git(repo, ["cat-file", "-s", blob])? != expected.len().to_string() {
+        return Err(mismatch());
+    }
+    let bytes = command(repo).args(["cat-file", "blob", blob]).output()?;
+    if !bytes.status.success() || bytes.stdout != expected {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

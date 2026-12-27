@@ -106,26 +106,58 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn insert_attempt(
+    tx: &rusqlite::Transaction<'_>,
+    goal: &GoalSnapshot,
+    attempt: &Attempt,
+) -> Result<()> {
+    if attempt.goal_revision() != Some((goal.id.as_str(), goal.revision)) {
+        return Err(stale_goal());
+    }
+    let (version, revision) = current_version(tx, &goal.id)?;
+    if version != goal.version || revision != goal.revision {
+        return Err(stale_goal());
+    }
+    if attempt.operation() == Operation::Implement {
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM resident_writers w
+             JOIN goal_attempts a ON w.trace=a.trace
+             WHERE w.goal_id=?1 AND (w.revision=?2 OR a.completion_json IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM resident_handoffs h
+                  WHERE h.previous=w.trace AND h.successor=?3 AND a.completion_json IS NOT NULL))",
+            params![goal.id, goal.revision, attempt.trace_id()],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Err(AiRoomError::InvalidInput(
+                "resident writer already assigned".into(),
+            ));
+        }
+    }
+    let pin = Pin::from(attempt);
+    let pin_json = serde_json::to_string(&pin)?;
+    let inserted = tx.execute(
+        "INSERT INTO goal_attempts (goal_id, revision, trace, pin_json, started_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(trace) DO NOTHING",
+        params![
+            goal.id,
+            goal.revision,
+            pin.trace,
+            pin_json,
+            chrono::Utc::now().timestamp_millis()
+        ],
+    )?;
+    if inserted != 1 {
+        return Err(AiRoomError::InvalidInput("trace already started".into()));
+    }
+    Ok(())
+}
+
 impl WorkspaceDb {
     pub(crate) fn start_goal_attempt(&self, goal: &GoalSnapshot, attempt: &Attempt) -> Result<()> {
-        if attempt.goal_revision() != Some((goal.id.as_str(), goal.revision)) {
-            return Err(stale_goal());
-        }
         let mut conn = self.goals_mutex()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (version, revision) = current_version(&tx, &goal.id)?;
-        if version != goal.version || revision != goal.revision {
-            return Err(stale_goal());
-        }
-        let pin = Pin::from(attempt);
-        let pin_json = serde_json::to_string(&pin)?;
-        let inserted=tx.execute(
-            "INSERT INTO goal_attempts (goal_id, revision, trace, pin_json, started_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(trace) DO NOTHING",
-            params![goal.id, goal.revision, pin.trace, pin_json, chrono::Utc::now().timestamp_millis()],
-        )?;
-        if inserted != 1 {
-            return Err(AiRoomError::InvalidInput("trace already started".into()));
-        }
+        insert_attempt(&tx, goal, attempt)?;
         tx.commit()?;
         Ok(())
     }

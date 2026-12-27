@@ -168,3 +168,201 @@ fn replay_does_not_reset() {
     assert_eq!(d.inspect(127).deadline_ms, Some(126));
     assert!(d.inspect(127).overdue);
 }
+
+#[cfg(test)]
+mod intervention_tests {
+    use super::*;
+
+    #[test]
+    fn recycled_worker_identity_is_not_trusted() {
+        let owner = Uuid::new_v4();
+        let mut d = dispatch(owner);
+        let key = RunKey {
+            host: Uuid::new_v4(),
+            instance: Uuid::new_v4(),
+        };
+        let other = RunKey {
+            host: Uuid::new_v4(),
+            instance: Uuid::new_v4(),
+        };
+        let now = d.created_ms + d.limits.ack_ms + 1;
+        assert_eq!(
+            advise(
+                &d,
+                key,
+                Observation::Stopped(other),
+                Control::Running,
+                0,
+                0,
+                now
+            ),
+            Action::Inspect
+        );
+        assert_eq!(
+            advise(
+                &d,
+                key,
+                Observation::Stopped(key),
+                Control::Running,
+                0,
+                0,
+                now
+            ),
+            Action::Retry
+        );
+        d.generation = Some(1);
+        assert_eq!(
+            advise(
+                &d,
+                key,
+                Observation::Stopped(key),
+                Control::Running,
+                0,
+                0,
+                now
+            ),
+            Action::Escalate
+        );
+    }
+
+    #[test]
+    fn stalled_work_differs_from_fresh_progress() {
+        let key = RunKey {
+            host: Uuid::new_v4(),
+            instance: Uuid::new_v4(),
+        };
+        let mut d = dispatch(Uuid::new_v4());
+        d.apply(Event::Acknowledge, 100).unwrap();
+        d.apply(Event::Progress(digest('a')), 105).unwrap();
+        assert_eq!(
+            advise(
+                &d,
+                key,
+                Observation::Running(key),
+                Control::Running,
+                0,
+                0,
+                106
+            ),
+            Action::Wait
+        );
+        let stalled = 106 + d.limits.progress_ms;
+        assert_eq!(
+            advise(
+                &d,
+                key,
+                Observation::Running(key),
+                Control::Running,
+                0,
+                0,
+                stalled
+            ),
+            Action::RequestStop
+        );
+        assert_eq!(
+            advise(
+                &d,
+                key,
+                Observation::Running(key),
+                Control::Running,
+                0,
+                1,
+                stalled
+            ),
+            Action::Escalate
+        );
+    }
+
+    #[test]
+    fn late_delivery_and_bounded_retries() {
+        let key = RunKey {
+            host: Uuid::new_v4(),
+            instance: Uuid::new_v4(),
+        };
+        let mut d = dispatch(Uuid::new_v4());
+        d.apply(Event::Acknowledge, 100).unwrap();
+        d.apply(Event::Terminal(true), 105).unwrap();
+        let late = d.terminal_ms.unwrap() + d.limits.delivery_ms + 1;
+        assert_eq!(
+            advise(&d, key, Observation::Unknown, Control::Running, 0, 0, late),
+            Action::Redeliver
+        );
+        assert_eq!(
+            advise(&d, key, Observation::Unknown, Control::Running, 0, 2, late),
+            Action::Escalate
+        );
+        let mut w = dispatch(Uuid::new_v4());
+        let now = w.created_ms + w.limits.ack_ms + 1;
+        assert_eq!(
+            advise(
+                &w,
+                key,
+                Observation::Stopped(key),
+                Control::Running,
+                MAX_RETRIES,
+                0,
+                now
+            ),
+            Action::Escalate
+        );
+        w.generation = Some(9);
+        assert_eq!(
+            advise(
+                &w,
+                key,
+                Observation::Stopped(key),
+                Control::Running,
+                0,
+                0,
+                now
+            ),
+            Action::Escalate
+        );
+    }
+
+    #[test]
+    fn unknown_lease_and_controls_override_counters() {
+        let key = RunKey {
+            host: Uuid::new_v4(),
+            instance: Uuid::new_v4(),
+        };
+        let d = dispatch(Uuid::new_v4());
+        let now = d.created_ms + d.limits.ack_ms + 1;
+        assert_eq!(
+            advise(
+                &d,
+                key,
+                Observation::Unknown,
+                Control::Running,
+                MAX_RETRIES,
+                2,
+                now
+            ),
+            Action::Inspect
+        );
+        assert_eq!(
+            advise(
+                &d,
+                key,
+                Observation::Unknown,
+                Control::Paused,
+                MAX_RETRIES,
+                2,
+                now
+            ),
+            Action::Wait
+        );
+        assert_eq!(
+            advise(
+                &d,
+                key,
+                Observation::Unknown,
+                Control::Cancelled,
+                MAX_RETRIES,
+                2,
+                now
+            ),
+            Action::Wait
+        );
+    }
+}

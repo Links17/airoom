@@ -1,6 +1,13 @@
 //! Durable supervision of resident writer claims. Only the host records
 //! receipt transitions. Elapsed time is a reason to inspect, never a lease.
 mod clock;
+mod intervention;
+mod policy;
+mod replacements;
+pub(super) use intervention::{activate, replace};
+pub use intervention::{Action, Observation, Replacement, RunKey, Watch};
+use policy::advise;
+const MAX_RETRIES: u8 = 2;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -101,6 +108,7 @@ pub struct Settings {
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     store::migrate(conn)?;
+    intervention::migrate(conn)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS goal_supervision(
         goal_id TEXT NOT NULL, revision INTEGER NOT NULL, settings TEXT NOT NULL,
@@ -143,7 +151,8 @@ pub(super) fn running(conn: &Connection, goal: &str, revision: i64) -> Result<()
 fn trace_control(conn: &Connection, trace: &str) -> Result<Control> {
     let (goal, revision): (String, i64) = conn.query_row(
         "SELECT a.goal_id,a.revision FROM goal_attempts a JOIN goals g
-        ON g.id=a.goal_id AND g.revision=a.revision WHERE a.trace=?1",
+        ON g.id=a.goal_id AND g.revision=a.revision WHERE a.trace=?1
+         AND NOT EXISTS(SELECT 1 FROM goal_replacements WHERE previous=a.trace)",
         [trace],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -172,13 +181,19 @@ pub(super) fn accepted(conn: &Connection, trace: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn register(tx: &Transaction<'_>, goal: &GoalSnapshot, trace: &str) -> Result<()> {
+pub(super) fn register(
+    tx: &Transaction<'_>,
+    goal: &GoalSnapshot,
+    trace: &str,
+    input: &str,
+) -> Result<()> {
     store::register(
         tx,
         trace,
         settings(tx, &goal.id, goal.revision)?.limits,
         now(),
-    )
+    )?;
+    intervention::register(tx, trace, input)
 }
 
 // Save the terminal event in the same transaction as the execution receipt.
@@ -254,7 +269,8 @@ impl WorkspaceDb {
         let conn = self.goals_mutex()?;
         let mut stmt = conn.prepare(
             "SELECT id,trace,state_json FROM goal_dispatches
-             WHERE json_extract(state_json,'$.decision') IS NULL ORDER BY rowid",
+             WHERE json_extract(state_json,'$.decision') IS NULL
+             AND NOT EXISTS(SELECT 1 FROM goal_replacements WHERE previous=goal_dispatches.trace) ORDER BY rowid",
         )?;
         let mut rows = stmt.query([])?;
         let mut pending = Vec::new();
@@ -283,10 +299,6 @@ impl WorkspaceDb {
         let mut state =
             store::load(&tx, trace)?.ok_or_else(|| invalid("unknown writer dispatch"))?;
         let timestamp = now();
-        // A duplicate acknowledgement must never authorize a second model call.
-        if matches!(event, Event::Acknowledge) && state.ack_ms.is_some() {
-            return Err(invalid("writer already started"));
-        }
         let progress = matches!(event, Event::Progress(_));
         state.apply(event, timestamp)?;
         if progress {
@@ -309,9 +321,6 @@ impl WorkspaceDb {
         Ok(())
     }
 
-    pub(super) fn begin_resident_work(&self, trace: &str) -> Result<()> {
-        self.transition(trace, Event::Acknowledge)
-    }
     pub fn record_worker_evidence(&self, trace: &str, digest: &str) -> Result<()> {
         self.transition(trace, Event::Progress(digest.into()))
     }

@@ -872,7 +872,7 @@ async fn replayed_evidence_cannot_mask_stalls_and_cancelled_output_is_history_on
     assert!(other.record_worker_evidence(trace, "heartbeat").is_err());
     let a = "a".repeat(64);
     let b = "b".repeat(64);
-    assert!(other.begin_resident_work(trace).is_err());
+    assert!(crate::db::goals::supervision::activate(&other, trace, &cancel).is_err());
     other.record_worker_evidence(trace, &a).unwrap();
     let pause = other
         .configure_supervision(&goal, 0, Control::Paused, Limits::default())
@@ -917,3 +917,5 @@ async fn closed_worker_rejects_even_previously_valid_progress() {
     assert!(other.record_worker_evidence(&trace, &digest).is_err());
     assert!(other.pending_dispatches().unwrap().is_empty());
 }
+
+mod intervention;

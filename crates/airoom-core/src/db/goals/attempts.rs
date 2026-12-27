@@ -179,7 +179,8 @@ impl WorkspaceDb {
         let (goal_id, revision, stored): (String, i64, String) = tx
             .query_row(
                 "SELECT goal_id, revision, pin_json FROM goal_attempts
-             WHERE trace=?1 AND completion_json IS NULL",
+             WHERE trace=?1 AND completion_json IS NULL
+             AND NOT EXISTS(SELECT 1 FROM goal_replacements WHERE previous=?1)",
                 params![pin.trace],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )

@@ -522,3 +522,5 @@ mod repairs {
 mod decisions;
 #[path = "goals/planning.rs"]
 mod planning;
+#[path = "goals/residents.rs"]
+mod residents;

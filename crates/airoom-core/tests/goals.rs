@@ -27,6 +27,7 @@ fn evidence(criterion: usize, outcome: Outcome) -> Evidence {
         verifier_version: "1".into(),
         digest: "c".repeat(64),
         artifact_ref: "artifact://test".into(),
+        reason: None,
         outcome,
     }
 }
@@ -312,4 +313,59 @@ fn legacy_schema_upgrade_preserves_messages_tasks_and_has_no_cross_goals() {
         .unwrap();
     assert_eq!(unique, 1);
     assert_eq!(partial, 1);
+}
+
+#[test]
+fn missing_flutter_config_is_not_a_pass_after_reopen() {
+    use airoom_core::db::goals::reports::{import_report, Expected};
+    use sha2::{Digest, Sha256};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("workspace.db");
+    let db = open_db(&path);
+    for rev in ["before", "after"] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/mobile")
+            .join(rev);
+        let manifest: serde_yaml::Value =
+            serde_yaml::from_slice(&std::fs::read(root.join("pubspec.yaml")).unwrap()).unwrap();
+        assert_eq!(
+            manifest["dev_dependencies"]["flutter_test"]["sdk"],
+            "flutter"
+        );
+        assert!(!root
+            .join(".dart_tool/package_config.json")
+            .try_exists()
+            .unwrap());
+
+        let goal = db.create_goal(spec(&["mobile.tests.widget"])).unwrap();
+        let sha = if rev == "before" {
+            "a".repeat(40)
+        } else {
+            "b".repeat(40)
+        };
+        let reason = "declared flutter_test but missing .dart_tool/package_config.json";
+        // This simulated runner emits an explicit zero-count report, never a fabricated pass.
+        let report = serde_json::to_vec(&serde_json::json!({
+            "schema_version":1,"criterion":0,"candidate_sha":sha,"environment":"fixture",
+            "verifier_version":"sim-1","executed":0,"passed":0,"failed":0,"reason":reason
+        }))
+        .unwrap();
+        let artifact = dir.path().join(format!("{rev}.json"));
+        std::fs::write(&artifact, &report).unwrap();
+        let expected = Expected {
+            criterion: 0,
+            candidate_sha: &sha,
+            environment: "fixture",
+            verifier_version: "sim-1",
+            digest: &format!("{:x}", Sha256::digest(&report)),
+            artifact_ref: artifact.to_str().unwrap(),
+        };
+        let check = import_report(&expected, &std::fs::read(&artifact).unwrap()).unwrap();
+        db.record_goal_check(&goal.id, goal.version, goal.revision, check)
+            .unwrap();
+        let snapshot = open_db(&path).goal_snapshot(&goal.id, None).unwrap();
+        assert_eq!(snapshot.checks[0].outcome, Outcome::NotRun);
+        assert_eq!(snapshot.checks[0].reason.as_deref(), Some(reason));
+    }
 }

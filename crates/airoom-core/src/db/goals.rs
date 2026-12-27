@@ -1,3 +1,5 @@
+pub mod reports;
+
 use std::sync::MutexGuard;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -31,6 +33,8 @@ pub struct Evidence {
     pub digest: String,
     pub artifact_ref: String,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]

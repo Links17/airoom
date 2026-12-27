@@ -11,6 +11,7 @@ import json
 import math
 import os
 import platform
+import plistlib
 import shutil
 import statistics
 import subprocess
@@ -26,7 +27,12 @@ FIXTURE = {"name": "airoom-git-half", "rust_edition": "2021", "node": "stdlib-on
 
 def run(cmd, cwd, env=None, timeout=180):
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, timeout=timeout, check=False)
+    try:
+        proc = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True,
+                              timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return {"cmd": cmd, "code": 124 if isinstance(error, subprocess.TimeoutExpired) else 127,
+                "seconds": round(time.perf_counter() - t0, 6), "stdout": "", "stderr": str(error)[-400:]}
     return {"cmd": cmd, "code": proc.returncode, "seconds": round(time.perf_counter() - t0, 6),
             "stdout": proc.stdout.decode("utf-8", "replace")[-400:],
             "stderr": proc.stderr.decode("utf-8", "replace")[-400:]}
@@ -80,11 +86,16 @@ def cpu_and_fs(tmp):
             pass
     elif system == "Darwin":
         brand = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=5)
-        st = subprocess.run(["stat", "-f", "%T", tmp], capture_output=True, text=True, timeout=5)
         if brand.returncode == 0 and brand.stdout.strip():
             cpu = brand.stdout.strip()
-        if st.returncode == 0:
-            fs = st.stdout.strip()
+        try:
+            rows = subprocess.check_output(["df", "-P", tmp], text=True, timeout=5).splitlines()
+            device = rows[-1].split()[0]
+            info = subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", device],
+                                           stderr=subprocess.DEVNULL, timeout=5)
+            fs = plistlib.loads(info).get("FilesystemType")
+        except (OSError, ValueError, subprocess.SubprocessError, IndexError, plistlib.InvalidFileException):
+            fs = None
     return cpu, fs
 
 
@@ -117,8 +128,9 @@ def toolchain():
         if not path:
             found[name] = {"present": False, "version": None}
             continue
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=15)
-        found[name] = {"present": proc.returncode == 0, "path": path, "version": (proc.stdout or proc.stderr).strip()}
+        result = run(args, Path.cwd(), timeout=15)
+        found[name] = {"present": result["code"] == 0,
+                       "version": (result["stdout"] or result["stderr"]).strip()}
     return found
 
 

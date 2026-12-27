@@ -437,3 +437,18 @@ fn gitlinks_are_not_representable_as_a_flat_checkpoint() {
 mod proposals;
 
 mod supervision;
+
+#[test]
+fn repair_tree_rejects_other_bytes_extra_paths_and_intermediate_commits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repair");
+    let (old, head) = init(&repo);
+    verify_repair_tree(&repo, &old, &head, "a.txt", b"two").unwrap();
+    assert!(verify_repair_tree(&repo, &old, &head, "a.txt", b"wrong").is_err());
+    fs::write(repo.join("other.txt"), "extra").unwrap();
+    run(&repo, &["add", "other.txt"]);
+    advance_candidate(&repo);
+    let later = run(&repo, &["rev-parse", "HEAD"]);
+    assert!(verify_repair_tree(&repo, &head, &later, "a.txt", b"later").is_err());
+    assert!(verify_repair_tree(&repo, &old, &later, "a.txt", b"later").is_err());
+}

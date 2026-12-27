@@ -122,8 +122,10 @@ pub(super) fn insert_attempt(
         let taken: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM resident_writers w
              JOIN goal_attempts a ON w.trace=a.trace
-             WHERE w.goal_id=?1 AND (w.revision=?2 OR a.completion_json IS NULL))",
-            params![goal.id, goal.revision],
+             WHERE w.goal_id=?1 AND (w.revision=?2 OR a.completion_json IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM resident_handoffs h
+                  WHERE h.previous=w.trace AND h.successor=?3 AND a.completion_json IS NOT NULL))",
+            params![goal.id, goal.revision, attempt.trace_id()],
             |r| r.get(0),
         )?;
         if taken {

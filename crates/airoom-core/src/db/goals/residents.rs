@@ -5,7 +5,9 @@ mod mission;
 mod store;
 
 use super::{load_snapshot, WorkspaceDb};
-pub use dispatch::{BugJob, Verification};
+pub use dispatch::{
+    AppliedRepair, BugJob, RepairOutput, RepairPreview, RepairRequest, Verification,
+};
 pub use mission::{Completion, Escalation, Handoff, Mission, Role};
 use serde::{Deserialize, Serialize};
 pub use store::{Audit, Change};

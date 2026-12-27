@@ -282,5 +282,51 @@ pub(super) fn review_head(path: &Path, baseline: &str) -> Result<String> {
     Ok(head)
 }
 
+/// Compare immutable Git objects, never checkout text transformed by filters.
+/// The initial repair adapter supports a single reviewed text-file change.
+pub(super) fn verify_repair_tree(
+    repo: &Path,
+    baseline: &str,
+    head: &str,
+    path: &str,
+    expected: &[u8],
+) -> Result<()> {
+    let mismatch =
+        || AiRoomError::Permission("repair commit differs from the reviewed patch".into());
+    let parents = git(repo, ["rev-list", "--parents", "-n", "1", head])?;
+    let changed = git(
+        repo,
+        [
+            "diff-tree",
+            "--no-commit-id",
+            "--no-renames",
+            "--name-only",
+            "-r",
+            "-z",
+            baseline,
+            head,
+        ],
+    )?;
+    if parents != format!("{head} {baseline}") || changed != format!("{path}\0") {
+        return Err(mismatch());
+    }
+    let entry = |sha: &str| git(repo, ["--literal-pathspecs", "ls-tree", sha, "--", path]);
+    let before = entry(baseline)?;
+    let after = entry(head)?;
+    let mode = after.split_whitespace().next().ok_or_else(mismatch)?;
+    if !matches!(mode, "100644" | "100755") || before.split_whitespace().next() != Some(mode) {
+        return Err(mismatch());
+    }
+    let blob = after.split_whitespace().nth(2).ok_or_else(mismatch)?;
+    if git(repo, ["cat-file", "-s", blob])? != expected.len().to_string() {
+        return Err(mismatch());
+    }
+    let bytes = command(repo).args(["cat-file", "blob", blob]).output()?;
+    if !bytes.status.success() || bytes.stdout != expected {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) mod tests;

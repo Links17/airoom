@@ -21,3 +21,14 @@ The last line of every mission excludes direct repository edits, tool grants, se
 Disabling a binding preserves its history. Deletion clears its stored snapshots and retains audit metadata and worker trace references. A deleted binding cannot be rolled back. Neither operation starts a new worker.
 
 The fixtures exercise local Rust APIs. They do not install a scheduler or enable a live service.
+
+## Local repair after a failed check
+
+When a pinned candidate fails, use the current plan to open a repair ledger for that criterion. The host controls the budget and re-derives the policy context on every dispatch.
+
+- For a patch step, acquire a Git lease on the failed candidate. The first adapter accepts one existing text file whose exact relative path appears in the goal scope. Pass the current decision ticket, independently pinned failure report, active writer trace and repair sequence to `dispatch_repair`.
+- The call reserves the slot synchronously. Await its result immediately. The journal records the previous writer, successor, lease generation, path and binding revisions. A dropped future or lost response needs reconciliation. The planner never starts a replacement on a poll.
+- Inspect `RepairOutput::preview` and have a separate reviewer authorize the proposal digest. Applying it checks the lease and input again. Keep the returned `AppliedRepair` until the host has prepared a clean, single-parent verification commit on the previous candidate. Pass the proof and checkout to `pin_reviewed_repair`. Extra paths, mode changes and different file bytes invalidate the pin.
+- Run independent verification, record results and settle the matching attempt. Only a completed check spends a round. Local review requires a successful ledger and matching current evidence for every criterion. The host still owns lease reconciliation and cleanup.
+
+The application proof is held in memory. If it is lost after writing the leased file, retain the workspace for inspection. Never retry the write or infer success from transport status.

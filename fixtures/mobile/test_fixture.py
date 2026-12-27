@@ -29,6 +29,8 @@ def image_refs(root):
 
 
 def resolve_drawable(res_dir, ref):
+    if ref != "@drawable/launch_mark":
+        raise AssertionError("unexpected bitmap reference")
     name = ref[len("@drawable/"):]
     bitmap = res_dir / "drawable" / (name + ".png")
     if not bitmap.is_file():
@@ -56,13 +58,14 @@ class FixturePreflight(unittest.TestCase):
             assets.mkdir(parents=True)
             (res / "drawable" / "launch_mark.png").write_bytes(PNG)
             (assets / "launch_mark.png").write_bytes(PNG)
-            ref = image_refs(load("after/res/drawable/launch_background.xml"))[0]
-            found = resolve_drawable(res, ref)
-            self.assertEqual(found.read_bytes(), PNG)
+            for variant in ("drawable", "drawable-v21"):
+                refs = image_refs(load(f"after/res/{variant}/launch_background.xml"))
+                self.assertEqual(refs, ["@drawable/launch_mark"])
+                self.assertEqual(resolve_drawable(res, refs[0]).read_bytes(), PNG)
             self.assertTrue((assets / "launch_mark.png").is_file())
-            found.unlink()
+            (res / "drawable" / "launch_mark.png").unlink()
             with self.assertRaises(AssertionError):
-                resolve_drawable(res, ref)
+                resolve_drawable(res, "@drawable/launch_mark")
 
     def test_yaml_assets_list(self):
         if yaml is None:

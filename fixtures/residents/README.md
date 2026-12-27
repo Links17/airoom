@@ -34,6 +34,18 @@ Use `configure_supervision` with the current goal snapshot and supervision setti
 
 Pause blocks new claims and application. Workers already in flight can still report progress while paused. A late terminal receipt survives pause or cancellation as history. The host must still signal active processes, reconcile any operation already in progress and confirm termination before reassignment. These local APIs do not start a watchdog, redeliver messages or kill processes.
 
+## Intervening when a deadline passes
+
+Read `current_worker_watches` on startup alongside the recovery queue. Use `watch_dispatch` to refresh a single trace. Each watch includes the last evidence, next deadline, owner, control version, intervention count and a key identifying one future in one host session. A missing local handle means ownership is unknown. A numeric process ID, heartbeat or elapsed deadline cannot establish termination.
+
+1. Inspect the worker, test output or external wait outside the transaction. Record new milestone evidence first. A changed dispatch or control setting invalidates the watch. Re-read before acting.
+2. Call `intervene` with the exact watch, a trusted observation, the digest of the inspection evidence and the current time. A stop request cancels only the matching local child token. The parent and other workers continue. A disconnected host still needs independent reconciliation.
+3. Delivery and verification each allow two reminders with separate cooldowns. Each issued intervention needs a fresh inspection digest. The host owns message delivery. An escalation is recorded once per stage and remains visible after restart. Never start another worker to redeliver a result.
+4. Use `retry_resident_bug` only for an unleased text task with a confirmed exit, unchanged approved input and the original owner, binding version, route and policy. A dropped task with no local handle still requires independent exit evidence. A requested stop requires a recorded cancellation and explicit owner rejection. Keep repairs with leases or unresolved effects in reconciliation.
+5. Two replacements per chain are allowed. A replacement atomically retires the old writer and records a new trace. If registration fails, the old claim remains. Replaced traces retain their actual history, including missing receipts. A late callback cannot advance the replacement.
+
+The host supplies the inspection loop and evidence. These APIs do not monitor OS processes, send messages or authorize external effects.
+
 ## Local repair after a failed check
 
 When a pinned candidate fails, use the current plan to open a repair ledger for that criterion. The host controls the budget and re-derives the policy context on every dispatch.

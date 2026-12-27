@@ -183,7 +183,7 @@ impl WorkspaceDb {
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
     ) -> Result<Receipt> {
-        let (attempt, _) = self.claim_writer(goal, &job, None, policy)?;
+        let (attempt, _) = self.claim_writer(goal, &job, None, policy, None)?;
         self.run_claimed(attempt, job.approved_input, transport, cancel)
             .await
     }
@@ -199,7 +199,7 @@ impl WorkspaceDb {
         transport: &'a dyn TextTransport,
         cancel: &'a CancellationToken,
     ) -> impl std::future::Future<Output = Result<RepairOutput>> + Send + 'a {
-        let claim = self.claim_writer(goal, &job, Some(request), policy);
+        let claim = self.claim_writer(goal, &job, Some(request), policy, None);
         async move {
             let (attempt, grant) = claim?;
             let grant = grant.ok_or_else(|| denied("missing repair grant"))?;
@@ -214,12 +214,32 @@ impl WorkspaceDb {
         }
     }
 
+    /// The supervisor has independently verified that the original, unleased
+    /// text task stopped. A retry never applies a patch or reuses its trace.
+    pub async fn retry_resident_bug(
+        &self,
+        goal: &GoalSnapshot,
+        job: BugJob<'_>,
+        retry: supervision::Replacement<'_>,
+        policy: &Policy,
+        transport: &dyn TextTransport,
+        cancel: &CancellationToken,
+    ) -> Result<Receipt> {
+        if cancel.is_cancelled() {
+            return Err(denied("retry cancelled"));
+        }
+        let (attempt, _) = self.claim_writer(goal, &job, None, policy, Some(retry))?;
+        self.run_claimed(attempt, job.approved_input, transport, cancel)
+            .await
+    }
+
     fn claim_writer(
         &self,
         goal: &GoalSnapshot,
         job: &BugJob<'_>,
         repair: Option<RepairRequest<'_>>,
         policy: &Policy,
+        retry: Option<supervision::Replacement<'_>>,
     ) -> Result<(execution::Attempt, Option<Grant>)> {
         let attempt = policy
             .pin_goal(
@@ -258,12 +278,19 @@ impl WorkspaceDb {
             {
                 return Err(denied("an active engineering binding is required"));
             }
+            if let Some(request) = retry {
+                if repair.is_some() || load_snapshot(&tx, &goal.id, None)? != *goal {
+                    return Err(stale_goal());
+                }
+                supervision::replace(&tx, goal, job, &attempt, request)?;
+            }
             // A previous writer from outside the resident workflow also
             // holds its slot until the host reconciles the pending receipt.
             {
                 let mut stmt = tx.prepare(
                     "SELECT pin_json FROM goal_attempts
-                     WHERE goal_id=?1 AND completion_json IS NULL",
+                     WHERE goal_id=?1 AND completion_json IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM goal_replacements WHERE previous=goal_attempts.trace)",
                 )?;
                 let rows = stmt.query_map([&goal.id], |row| row.get::<_, String>(0))?;
                 for row in rows {
@@ -307,7 +334,7 @@ impl WorkspaceDb {
                 params![goal.id,goal.revision,owner.id.to_string(),owner.version,owner.mission_revision,
                     owner.memory_revision,attempt.trace_id()])?;
             }
-            supervision::register(&tx, goal, attempt.trace_id())?;
+            supervision::register(&tx, goal, attempt.trace_id(), job.approved_input)?;
             tx.commit()?;
         }
         Ok((attempt, grant))
@@ -320,8 +347,8 @@ impl WorkspaceDb {
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
     ) -> Result<Receipt> {
-        self.begin_resident_work(attempt.trace_id())?;
-        let receipt = execution::run(transport, attempt, input, cancel).await;
+        let active = supervision::activate(self, attempt.trace_id(), cancel)?;
+        let receipt = execution::run(transport, attempt, input, &active.cancel).await;
         if !self.finish_goal_attempt(&receipt)? {
             return Err(stale_goal());
         }

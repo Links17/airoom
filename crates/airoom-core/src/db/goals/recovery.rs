@@ -157,8 +157,9 @@ impl WorkspaceDb {
                 SELECT 1 FROM goal_checkpoints c WHERE c.operation=o.id
                 AND (c.checking_source=1 OR c.checking_target=1)) OR
                 (o.kind='repair' AND w.trace IS NOT NULL AND w.candidate IS NULL))
-             WHERE a.completion_json IS NULL OR (w.trace IS NOT NULL AND a.revision=g.revision)
-                 OR o.id IS NOT NULL
+             WHERE NOT EXISTS(SELECT 1 FROM goal_replacements WHERE previous=a.trace)
+             AND (a.completion_json IS NULL OR (w.trace IS NOT NULL AND a.revision=g.revision)
+                 OR o.id IS NOT NULL)
              ORDER BY a.sequence,o.rowid"
         )?;
         let mut rows = stmt.query([])?;
@@ -251,14 +252,18 @@ impl WorkspaceDb {
         let intent = Intent::new(trace, kind, lease, input_digest)?;
         let mut conn = self.goals_mutex()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, Option<String>, Option<String>, Option<i64>)> = tx.query_row(
-            "SELECT r.spec_json,h.candidate,h.workspace,h.lease_generation
+        let row: Option<(String, Option<String>, Option<String>, Option<i64>)> = tx
+            .query_row(
+                "SELECT r.spec_json,h.candidate,h.workspace,h.lease_generation
              FROM goal_attempts a JOIN goals g ON g.id=a.goal_id AND g.revision=a.revision
              JOIN goal_revisions r ON r.goal_id=g.id AND r.revision=g.revision
              LEFT JOIN resident_handoffs h ON h.successor=a.trace
-             WHERE a.trace=?1 AND NOT EXISTS(SELECT 1 FROM resident_handoffs WHERE previous=a.trace)",
-            [trace], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).optional()?;
+             WHERE a.trace=?1 AND NOT EXISTS(SELECT 1 FROM resident_handoffs WHERE previous=a.trace)
+             AND NOT EXISTS(SELECT 1 FROM goal_replacements WHERE previous=a.trace)",
+                [trace],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
         let (json, base, workspace, generation) =
             row.ok_or_else(|| invalid("unknown or stale operation attempt"))?;
         let spec: super::GoalSpec = serde_json::from_str(&json)?;

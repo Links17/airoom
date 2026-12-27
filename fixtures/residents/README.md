@@ -22,6 +22,18 @@ Disabling a binding preserves its history. Deletion clears its stored snapshots 
 
 The fixtures exercise local Rust APIs. They do not install a scheduler or enable a live service.
 
+## Supervising a writer without an open room
+
+Use `configure_supervision` with the current goal snapshot and supervision settings version to set budgets or pause, resume or cancel a revision. Cancellation is final for that revision. A new dispatch captures its budgets at claim time. Defaults are 60 seconds to acknowledge, 5 minutes between progress observations, 60 seconds for delivery and 10 minutes for owner verification.
+
+1. The host records a dispatch ID, binding owner, trace and any repair lease generation in the writer transaction. First execution of the claimed task acknowledges local worker start before transport. A dropped, unpolled repair stays unacknowledged. Never infer that a model provider received a request from this local acknowledgement.
+2. Read `pending_dispatches` at restart. Check the current goal revision and `supervision_settings` before acting. A pending row can be historical, paused or cancelled. Inspect `resident_dispatch` by trace for settled history. Use `Dispatch::inspect(now_ms)` to see the stage, deadline and overdue flag.
+3. Supply a lowercase SHA-256 digest of each independently observed milestone through `record_worker_evidence`. Replaying any earlier digest cannot extend the deadline. Do not hash a heartbeat or a timestamp as evidence. Timeouts call for inspection of process ownership, logs or checks. They cannot grant a replacement writer. Late results from the same active claim can still arrive.
+4. A terminal receipt and dispatch result commit together. Deliver the actual result to the bound owner, then call `confirm_owner_delivery`. Record its separate assessment through `decide_worker_output`. Use the same trace and owner to repeat a lost confirmation. A missing payload requires reconciliation. A failure cannot be accepted.
+5. Accepting a worker output allows the host to consider the proposal for application and pinning. Independent review, lease validation and fresh verification evidence remain required. Existing claims that predate dispatch tracking need explicit reconciliation. No historical acknowledgements are invented.
+
+Pause blocks new claims and application. Workers already in flight can still report progress while paused. A late terminal receipt survives pause or cancellation as history. The host must still signal active processes, reconcile any operation already in progress and confirm termination before reassignment. These local APIs do not start a watchdog, redeliver messages or kill processes.
+
 ## Local repair after a failed check
 
 When a pinned candidate fails, use the current plan to open a repair ledger for that criterion. The host controls the budget and re-derives the policy context on every dispatch.

@@ -137,6 +137,13 @@ impl WorkspaceDb {
         if ctx.conditions.is_empty() || ctx.conditions.len() != live.spec.criteria.len() {
             return Err(invalid("supply one condition per goal criterion"));
         }
+        let control = super::supervision::settings(tx, &goal.id, goal.revision)?.control;
+        if control != super::supervision::Control::Running {
+            return Ok(Plan {
+                next: None,
+                blocked: vec![(0, Blocker::Stopped(format!("Goal {control:?}")))],
+            });
+        }
         if let Some(id) = super::recovery::unresolved(tx, &goal.id)? {
             return Ok(Plan {
                 next: Some(Step::ReconcileOperation { id }),
@@ -166,6 +173,8 @@ impl WorkspaceDb {
                                 "Writer {trace} failed. {}",
                                 failure.diagnostic()
                             ))
+                        } else if super::supervision::rejected(tx, &trace)? {
+                            Blocker::Stopped(format!("Owner rejected writer {trace}"))
                         } else if candidate.is_none() {
                             return Ok(Plan {
                                 next: Some(Step::ReviewProposal {

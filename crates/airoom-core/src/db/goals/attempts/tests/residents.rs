@@ -5,9 +5,17 @@ use crate::db::goals::{
         Binding, BugJob, Change, Completion as Criterion, Design, Editor, Escalation, Handoff,
         Memory, Mission, Role, Verification,
     },
+    supervision::{Control, Decision, Limits, Stage},
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+fn accept(db: &WorkspaceDb, trace: &str) {
+    let d = db.resident_dispatch(trace).unwrap().unwrap();
+    db.confirm_owner_delivery(trace, d.owner).unwrap();
+    db.decide_worker_output(trace, d.owner, Decision::Accepted)
+        .unwrap();
+}
 
 fn editor() -> Editor {
     Editor {
@@ -189,6 +197,8 @@ async fn completion_requires_a_fresh_matching_independent_artifact() {
     let trace = receipt.attempt().trace_id();
     drop(db);
     let db = reopen(&dir);
+    assert!(db.pin_resident_candidate(&goal, trace, &checkout).is_err());
+    accept(&db, trace);
     let mut checks = [Verification {
         pin,
         artifact: &bytes,
@@ -263,15 +273,27 @@ use crate::db::goals::{
 
 #[tokio::test]
 async fn repair_handoff_is_scoped_to_the_live_writer_and_awaits_a_fresh_check() {
-    repair_cycle(false).await;
+    repair_cycle(Stop::Never).await;
 }
 
 #[tokio::test]
 async fn crash_after_rename_recovers_proof_without_overwriting_later_edits() {
-    repair_cycle(true).await;
+    repair_cycle(Stop::AfterRename).await;
 }
 
-async fn repair_cycle(interrupt: bool) {
+#[tokio::test]
+async fn dropping_unpolled_worker_keeps_claim_and_never_synthesizes_ack() {
+    repair_cycle(Stop::BeforeAck).await;
+}
+
+enum Stop {
+    Never,
+    BeforeAck,
+    AfterRename,
+}
+
+async fn repair_cycle(stop: Stop) {
+    let interrupt = matches!(stop, Stop::AfterRename);
     use crate::db::goals::recovery::{Claim, Kind as OperationKind, Recovery};
     let (dir, db, goal) = fixture();
     let checkout = dir.path().join("repair-independent");
@@ -290,6 +312,7 @@ async fn repair_cycle(interrupt: bool) {
         .await
         .unwrap();
     let previous = first.attempt().trace_id().to_owned();
+    accept(&db, &previous);
     assert_eq!(
         db.pin_resident_candidate(&goal, &previous, &checkout)
             .unwrap(),
@@ -426,6 +449,12 @@ async fn repair_cycle(interrupt: bool) {
         other.goal_recovery_queue().unwrap().as_slice(),
         [Recovery::InspectProcess { .. }]
     ));
+    let queued = other.pending_dispatches().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].generation, Some(lease.generation));
+    assert_eq!(queued[0].owner, live.id);
+    assert_eq!(queued[0].inspect(i64::MAX).stage, Stage::Acknowledge);
+    assert!(queued[0].inspect(i64::MAX).overdue);
     let waiting = other.plan_goal(&goal, request(seq).context).unwrap();
     assert!(waiting.next.is_none());
     assert!(matches!(
@@ -437,6 +466,21 @@ async fn repair_cycle(interrupt: bool) {
         .await
         .is_err());
     assert_eq!(local.calls.load(Ordering::SeqCst), 2);
+    if matches!(stop, Stop::BeforeAck) {
+        drop(in_flight);
+        let restarted = reopen(&dir);
+        assert_eq!(restarted.pending_dispatches().unwrap(), queued);
+        assert!(restarted
+            .record_worker_evidence(&queued[0].trace, &"a".repeat(64))
+            .is_err());
+        assert!(restarted
+            .dispatch_repair(&goal, job(&live), request(seq), &policy, &local, &cancel)
+            .await
+            .is_err());
+        assert_eq!(restarted.goal_attempts(&goal.id, 1).unwrap().len(), 2);
+        assert_eq!(local.calls.load(Ordering::SeqCst), 2);
+        return;
+    }
     let receipt = in_flight.await.unwrap();
     let repaired = receipt.receipt().attempt().trace_id().to_owned();
     assert_ne!(repaired, previous);
@@ -471,6 +515,11 @@ async fn repair_cycle(interrupt: bool) {
     assert!(db
         .pin_resident_candidate(&goal, &repaired, &checkout)
         .is_err());
+    assert_eq!(
+        other.resident_dispatch(&repaired).unwrap().unwrap().id,
+        queued[0].id
+    );
+    accept(&other, &repaired);
     let preview = receipt.preview().unwrap();
     assert_eq!(preview.proposal().before(), "two");
     assert_eq!(preview.proposal().after(), "later");
@@ -642,4 +691,229 @@ impl TextTransport for PatchWriter {
         Ok(Reply{observed:identity(a.requested()),usage:Default::default(),
             text:serde_json::json!({"version":1,"baseline":self.0,"path":"a.txt","find":"two","replace":"later"}).to_string()})
     }
+}
+
+#[tokio::test]
+async fn lost_delivery_is_not_worker_failure_or_permission_to_retry() {
+    let (dir, db, goal) = fixture();
+    let one = owner(&db);
+    let local = Local::new(false);
+    let policy = policy(1);
+    let cancel = CancellationToken::new();
+    db.dispatch_bug(&goal, job(&one), &policy, &local, &cancel)
+        .await
+        .unwrap();
+    drop(db);
+    let db = reopen(&dir);
+    let queue = db.pending_dispatches().unwrap();
+    assert_eq!(queue.len(), 1);
+    let d = &queue[0];
+    assert_eq!(d.inspect(i64::MAX).stage, Stage::Deliver);
+    assert_eq!(d.success, Some(true));
+    assert!(db
+        .decide_worker_output(&d.trace, one.id, Decision::Accepted)
+        .is_err());
+    assert!(db.confirm_owner_delivery(&d.trace, Uuid::new_v4()).is_err());
+    assert!(db
+        .dispatch_bug(&goal, job(&one), &policy, &local, &cancel)
+        .await
+        .is_err());
+    assert_eq!(local.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(db.pending_dispatches().unwrap(), queue);
+}
+
+#[tokio::test]
+async fn delivery_survives_lost_decision_and_replays_are_idempotent() {
+    let (dir, db, goal) = fixture();
+    let one = owner(&db);
+    let receipt = db
+        .dispatch_bug(
+            &goal,
+            job(&one),
+            &policy(1),
+            &Local::new(false),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let trace = receipt.attempt().trace_id();
+    db.confirm_owner_delivery(trace, one.id).unwrap();
+    drop(db);
+    let db = reopen(&dir);
+    let waiting = db.resident_dispatch(trace).unwrap().unwrap();
+    assert_eq!(waiting.inspect(i64::MAX).stage, Stage::Verify);
+    assert_eq!(waiting.decision, None);
+    db.confirm_owner_delivery(trace, one.id).unwrap();
+    assert_eq!(db.pending_dispatches().unwrap(), vec![waiting]);
+    assert!(db
+        .decide_worker_output(trace, Uuid::new_v4(), Decision::Accepted)
+        .is_err());
+    db.decide_worker_output(trace, one.id, Decision::Accepted)
+        .unwrap();
+    let other = reopen(&dir);
+    let settled = other.resident_dispatch(trace).unwrap().unwrap();
+    assert!(other.pending_dispatches().unwrap().is_empty());
+    other
+        .decide_worker_output(trace, one.id, Decision::Accepted)
+        .unwrap();
+    assert!(other
+        .decide_worker_output(trace, one.id, Decision::Rejected)
+        .is_err());
+    assert_eq!(db.resident_dispatch(trace).unwrap(), Some(settled));
+    assert!(db.goal_snapshot(&goal.id, None).unwrap().checks.is_empty());
+}
+
+#[tokio::test]
+async fn pause_and_cancellation_survive_restart_and_block_new_work() {
+    let (dir, db, goal) = fixture();
+    let one = owner(&db);
+    let local = Local::new(false);
+    let limits = Limits {
+        ack_ms: 5,
+        ..Limits::default()
+    };
+    assert!(db
+        .configure_supervision(
+            &goal,
+            0,
+            Control::Running,
+            Limits {
+                delivery_ms: 0,
+                ..limits
+            }
+        )
+        .is_err());
+    let paused = db
+        .configure_supervision(&goal, 0, Control::Paused, limits)
+        .unwrap();
+    drop(db);
+    let db = reopen(&dir);
+    assert_eq!(db.supervision_settings(&goal.id, 1).unwrap(), paused);
+    assert!(db
+        .configure_supervision(&goal, 0, Control::Running, limits)
+        .is_err());
+    assert!(db
+        .dispatch_bug(
+            &goal,
+            job(&one),
+            &policy(1),
+            &local,
+            &CancellationToken::new()
+        )
+        .await
+        .is_err());
+    assert_eq!(local.calls.load(Ordering::SeqCst), 0);
+    let resumed = db
+        .configure_supervision(&goal, paused.version, Control::Running, limits)
+        .unwrap();
+    let receipt = db
+        .dispatch_bug(
+            &goal,
+            job(&one),
+            &policy(1),
+            &local,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let trace = receipt.attempt().trace_id();
+    assert_eq!(db.resident_dispatch(trace).unwrap().unwrap().limits, limits);
+    let cancelled = db
+        .configure_supervision(&goal, resumed.version, Control::Cancelled, limits)
+        .unwrap();
+    let other = reopen(&dir);
+    assert_eq!(other.supervision_settings(&goal.id, 1).unwrap(), cancelled);
+    assert!(other
+        .configure_supervision(&goal, cancelled.version, Control::Running, limits)
+        .is_err());
+    assert!(other.confirm_owner_delivery(trace, one.id).is_err());
+    assert!(other.start_goal_attempt(&goal, &attempt(&goal, 2)).is_err());
+}
+
+struct SlowWriter(tokio::sync::Notify);
+
+#[async_trait::async_trait]
+impl TextTransport for SlowWriter {
+    async fn probe(
+        &self,
+        p: Probe<'_>,
+        _: &CancellationToken,
+    ) -> std::result::Result<Observation, Failure> {
+        Ok(identity(p.route))
+    }
+    async fn generate(
+        &self,
+        a: &Attempt,
+        _: &str,
+        _: &CancellationToken,
+    ) -> std::result::Result<Reply, Failure> {
+        self.0.notified().await;
+        Ok(Reply {
+            observed: identity(a.requested()),
+            usage: Default::default(),
+            text: "fixture".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn replayed_evidence_cannot_mask_stalls_and_cancelled_output_is_history_only() {
+    let (dir, db, goal) = fixture();
+    let one = owner(&db);
+    let worker = SlowWriter(tokio::sync::Notify::new());
+    let cancel = CancellationToken::new();
+    let policy = policy(1);
+    let mut future = Box::pin(db.dispatch_bug(&goal, job(&one), &policy, &worker, &cancel));
+    assert!(futures::poll!(&mut future).is_pending());
+    let other = reopen(&dir);
+    let active = other.pending_dispatches().unwrap().pop().unwrap();
+    assert_eq!(active.inspect(i64::MAX).stage, Stage::Work);
+    let trace = &active.trace;
+    assert!(other.record_worker_evidence(trace, "heartbeat").is_err());
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    assert!(other.begin_resident_work(trace).is_err());
+    other.record_worker_evidence(trace, &a).unwrap();
+    let pause = other
+        .configure_supervision(&goal, 0, Control::Paused, Limits::default())
+        .unwrap();
+    other.record_worker_evidence(trace, &b).unwrap();
+    let progressed = db.resident_dispatch(trace).unwrap().unwrap();
+    assert_eq!(progressed.evidence, Some(b));
+    reopen(&dir).record_worker_evidence(trace, &a).unwrap();
+    assert_eq!(db.resident_dispatch(trace).unwrap().unwrap(), progressed);
+    other
+        .configure_supervision(&goal, pause.version, Control::Cancelled, Limits::default())
+        .unwrap();
+    worker.0.notify_one();
+    assert!(future.await.is_err());
+    let history = reopen(&dir);
+    let result = history.resident_dispatch(trace).unwrap().unwrap();
+    assert_eq!(result.success, Some(true));
+    assert!(result.decision.is_none());
+    assert!(history.confirm_owner_delivery(trace, one.id).is_err());
+    assert!(history.goal_attempts(&goal.id, 1).unwrap()[0]
+        .completion
+        .is_some());
+}
+
+#[tokio::test]
+async fn closed_worker_rejects_even_previously_valid_progress() {
+    let (dir, db, goal) = fixture();
+    let one = owner(&db);
+    let worker = SlowWriter(tokio::sync::Notify::new());
+    let cancel = CancellationToken::new();
+    let policy = policy(1);
+    let mut future = Box::pin(db.dispatch_bug(&goal, job(&one), &policy, &worker, &cancel));
+    assert!(futures::poll!(&mut future).is_pending());
+    let trace = db.pending_dispatches().unwrap().pop().unwrap().trace;
+    let digest = "c".repeat(64);
+    db.record_worker_evidence(&trace, &digest).unwrap();
+    worker.0.notify_one();
+    future.await.unwrap();
+    let other = reopen(&dir);
+    assert!(other.record_worker_evidence(&trace, &digest).is_err());
+    accept(&db, &trace);
+    assert!(other.record_worker_evidence(&trace, &digest).is_err());
+    assert!(other.pending_dispatches().unwrap().is_empty());
 }

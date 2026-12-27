@@ -248,6 +248,9 @@ impl WorkspaceDb {
             return Err(invalid("operation differs from the attempt workspace"));
         }
         let claim = journal::claim(&tx, &intent)?;
+        if matches!(claim, Claim::Execute(_)) {
+            super::supervision::allow_trace(&tx, trace)?;
+        }
         tx.commit()?;
         Ok(claim)
     }

@@ -5,7 +5,7 @@ use super::super::{
     attempts::{self, Completion, Pin},
     load_snapshot,
     reports::{import_report, Expected},
-    stale_goal, GoalSnapshot, Outcome,
+    stale_goal, supervision, GoalSnapshot, Outcome,
 };
 use super::super::{
     decisions::Ticket,
@@ -307,6 +307,7 @@ impl WorkspaceDb {
                 params![goal.id,goal.revision,owner.id.to_string(),owner.version,owner.mission_revision,
                     owner.memory_revision,attempt.trace_id()])?;
             }
+            supervision::register(&tx, goal, attempt.trace_id())?;
             tx.commit()?;
         }
         Ok((attempt, grant))
@@ -319,6 +320,7 @@ impl WorkspaceDb {
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
     ) -> Result<Receipt> {
+        self.begin_resident_work(attempt.trace_id())?;
         let receipt = execution::run(transport, attempt, input, cancel).await;
         if !self.finish_goal_attempt(&receipt)? {
             return Err(stale_goal());
@@ -380,6 +382,7 @@ impl WorkspaceDb {
         }
         let mut conn = self.goals_mutex()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        supervision::accepted(&tx, trace)?;
         let live = load_snapshot(&tx, &goal.id, None)?;
         if live != *goal {
             return Err(stale_goal());
@@ -470,6 +473,7 @@ impl WorkspaceDb {
         }
         let mut conn = self.goals_mutex()?;
         let tx = conn.transaction()?;
+        supervision::accepted(&tx, trace)?;
         if super::super::recovery::unresolved(&tx, &live.id)?.is_some() {
             return Err(denied("operation needs reconciliation before review"));
         }

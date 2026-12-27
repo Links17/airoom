@@ -2,6 +2,9 @@
 //! trusted local inputs. A successful check is a point-in-time observation,
 //! not process isolation or permission to skip validation on completion.
 
+mod patch;
+pub mod provider;
+
 use super::leases::{self, Lease, ObservedLease, WorkspaceIdentity};
 use crate::error::{AiRoomError, Result};
 use rusqlite::Connection;

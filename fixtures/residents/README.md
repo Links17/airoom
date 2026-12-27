@@ -31,4 +31,12 @@ When a pinned candidate fails, use the current plan to open a repair ledger for 
 - Inspect `RepairOutput::preview` and have a separate reviewer authorize the proposal digest. Applying it checks the lease and input again. Keep the returned `AppliedRepair` until the host has prepared a clean, single-parent verification commit on the previous candidate. Pass the proof and checkout to `pin_reviewed_repair`. Extra paths, mode changes and different file bytes invalidate the pin.
 - Run independent verification, record results and settle the matching attempt. Only a completed check spends a round. Local review requires a successful ledger and matching current evidence for every criterion. The host still owns lease reconciliation and cleanup.
 
-The application proof is held in memory. If it is lost after writing the leased file, retain the workspace for inspection. Never retry the write or infer success from transport status.
+## Recovering a host interruption
+
+Start with `WorkspaceDb::goal_recovery_queue` even when no room is open. This read-only inventory identifies attempts whose process, proposal, failure or candidate needs inspection. A pending operation takes precedence over a new dispatch. A completed repair receipt still needs a separate candidate pin.
+
+- For a checkpoint or external operation, call `claim_goal_operation` with the trace, lease and input digest before contacting the provider. Only `Execute` authorizes a first call. Use the returned ID as the provider idempotency key. On `Reconcile`, look up the existing ID independently and pass the confirmed receipt digest to `finish_goal_operation`. If the outcome is unknown, retain the workspace and leave the operation pending. On `Finished`, reuse the receipt. Never infer success from transport status.
+- For a reviewed repair, start from a clean, quiescent lease. The host records the intent before replacing the file. If the process exits after the rename, use `recover_resident_repair` with the same trace, registered provider and lease before pinning. Recovery checks the generation, baseline, tracked path, index, file metadata and expected bytes. It reconstructs the application proof only for the exact reviewed overlay. Preserve any divergent files for inspection. Never retry the write.
+- Read pending notices in sequence and acknowledge delivery separately. Delivery does not certify a candidate. A local review still requires independent evidence and no unresolved operation.
+
+These APIs require an execution host. This fixture does not run a startup service, supervise live processes, restore provider checkpoints or deliver notifications.

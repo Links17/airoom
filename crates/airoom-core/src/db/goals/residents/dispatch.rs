@@ -86,6 +86,7 @@ pub struct RepairRequest<'a> {
 /// Newly returned text is still untrusted. Application requires an
 /// independent review of the preview digest and a live, unchanged lease.
 pub struct RepairOutput {
+    db: WorkspaceDb,
     receipt: Receipt,
     grant: Grant,
 }
@@ -97,13 +98,18 @@ impl RepairOutput {
     pub fn preview(self) -> std::result::Result<RepairPreview, PatchError> {
         let trace = self.receipt.attempt().trace_id().to_owned();
         let preview = self.grant.preview(&self.receipt)?;
-        Ok(RepairPreview { trace, preview })
+        Ok(RepairPreview {
+            db: self.db,
+            trace,
+            preview,
+        })
     }
 }
 
 /// An opaque, single-attempt review. Only a successful, digest-checked
 /// application to the leased file can produce a pinning proof.
 pub struct RepairPreview {
+    db: WorkspaceDb,
     trace: String,
     preview: Preview,
 }
@@ -123,14 +129,28 @@ impl RepairPreview {
         digest: &str,
         cancel: &CancellationToken,
     ) -> std::result::Result<AppliedRepair, PatchError> {
-        let path = self.preview.path().to_owned();
-        let after = self.preview.after().to_owned();
+        if self.preview.digest() != digest {
+            return Err(PatchError::Review);
+        }
+        if cancel.is_cancelled() {
+            return Err(PatchError::Cancelled);
+        }
+        // Only journal writes for which recovery can verify the entire overlay.
+        self.preview.check_repair_input(git)?;
+        let lease = self.preview.lease().clone();
+        self.db
+            .start_reviewed_write(
+                &self.trace,
+                &lease,
+                self.preview.path(),
+                self.preview.after(),
+                digest,
+            )
+            .map_err(|_| PatchError::Workspace)?;
         self.preview.apply(git, digest, cancel)?;
-        Ok(AppliedRepair {
-            trace: self.trace,
-            path,
-            after,
-        })
+        self.db
+            .recover_resident_repair(&self.trace, git, &lease)
+            .map_err(|_| PatchError::DurabilityUnknown)
     }
 }
 
@@ -139,6 +159,22 @@ fn denied(message: &str) -> AiRoomError {
 }
 
 impl WorkspaceDb {
+    /// Recover only from the quiescent, still-leased checkout. A missing
+    /// or divergent file is left untouched for explicit reconciliation.
+    pub fn recover_resident_repair(
+        &self,
+        trace: &str,
+        git: &GitProvider<'_>,
+        lease: &Lease,
+    ) -> Result<AppliedRepair> {
+        let (path, after) = self.inspect_reviewed_write(trace, git, lease)?;
+        Ok(AppliedRepair {
+            trace: trace.into(),
+            path,
+            after,
+        })
+    }
+
     pub async fn dispatch_bug(
         &self,
         goal: &GoalSnapshot,
@@ -170,7 +206,11 @@ impl WorkspaceDb {
             let receipt = self
                 .run_claimed(attempt, job.approved_input, transport, cancel)
                 .await?;
-            Ok(RepairOutput { receipt, grant })
+            Ok(RepairOutput {
+                db: self.clone(),
+                receipt,
+                grant,
+            })
         }
     }
 
@@ -428,10 +468,14 @@ impl WorkspaceDb {
         if review_head(checkout, &live.spec.baseline_commit)? != candidate {
             return Err(denied("verification checkout changed after pin"));
         }
-        let conn = self.goals_mutex()?;
+        let mut conn = self.goals_mutex()?;
+        let tx = conn.transaction()?;
+        if super::super::recovery::unresolved(&tx, &live.id)?.is_some() {
+            return Err(denied("operation needs reconciliation before review"));
+        }
         // Goal versions do not advance on writer transfer. Recheck the
-        // current writer and the goal in a single read after Git inspection.
-        let current: bool = conn.query_row(
+        // current writer and the goal in the same snapshot after Git inspection.
+        let current: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM resident_writers w
              JOIN goals g ON g.id=w.goal_id AND g.revision=w.revision
              WHERE g.id=?1 AND g.version=?2 AND g.revision=?3 AND w.trace=?4 AND w.candidate=?5
@@ -442,6 +486,7 @@ impl WorkspaceDb {
         if !current {
             return Err(stale_goal());
         }
+        tx.commit()?;
         Ok(())
     }
 }

@@ -263,6 +263,16 @@ use crate::db::goals::{
 
 #[tokio::test]
 async fn repair_handoff_is_scoped_to_the_live_writer_and_awaits_a_fresh_check() {
+    repair_cycle(false).await;
+}
+
+#[tokio::test]
+async fn crash_after_rename_recovers_proof_without_overwriting_later_edits() {
+    repair_cycle(true).await;
+}
+
+async fn repair_cycle(interrupt: bool) {
+    use crate::db::goals::recovery::{Claim, Kind as OperationKind, Recovery};
     let (dir, db, goal) = fixture();
     let checkout = dir.path().join("repair-independent");
     let (baseline, initial) = crate::db::goals::worktrees::tests::init(&checkout);
@@ -412,6 +422,10 @@ async fn repair_handoff_is_scoped_to_the_live_writer_and_awaits_a_fresh_check() 
     // The claim is durable before the provider runs. A competing host
     // opening the DB must observe it and cannot launch a second writer.
     let other = reopen(&dir);
+    assert!(matches!(
+        other.goal_recovery_queue().unwrap().as_slice(),
+        [Recovery::InspectProcess { .. }]
+    ));
     let waiting = other.plan_goal(&goal, request(seq).context).unwrap();
     assert!(waiting.next.is_none());
     assert!(matches!(
@@ -426,6 +440,10 @@ async fn repair_handoff_is_scoped_to_the_live_writer_and_awaits_a_fresh_check() 
     let receipt = in_flight.await.unwrap();
     let repaired = receipt.receipt().attempt().trace_id().to_owned();
     assert_ne!(repaired, previous);
+    assert!(matches!(
+        other.goal_recovery_queue().unwrap().as_slice(),
+        [Recovery::InspectProposal { .. }]
+    ));
     let review = other.plan_goal(&goal, request(seq).context).unwrap();
     assert_eq!(
         review.next,
@@ -458,7 +476,63 @@ async fn repair_handoff_is_scoped_to_the_live_writer_and_awaits_a_fresh_check() 
     assert_eq!(preview.proposal().after(), "later");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
     let reviewed = preview.proposal().digest().to_string();
-    let applied = preview.apply(&git, &reviewed, &cancel).unwrap();
+    if interrupt {
+        db.goals_mutex()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER simulate_crash BEFORE UPDATE OF receipt ON goal_operations
+             BEGIN SELECT RAISE(ABORT,'simulate lost receipt'); END;",
+            )
+            .unwrap();
+    }
+    let result = preview.apply(&git, &reviewed, &cancel);
+    drop(other);
+    drop(db);
+    let db = reopen(&dir);
+    let applied = if interrupt {
+        use crate::db::goals::worktrees::provider::text_patch::PatchError;
+        assert!(matches!(result, Err(PatchError::DurabilityUnknown)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "later");
+        let pending = db.unfinished_goal_operations().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].intent.trace, repaired);
+        let notice = db.pending_goal_notices(0).unwrap();
+        assert_eq!(notice.len(), 1);
+        assert_eq!(db.goal_operation(&notice[0].id).unwrap(), pending[0]);
+        assert_eq!(
+            db.plan_goal(&goal, request(seq).context).unwrap().next,
+            Some(crate::db::goals::plan::Step::ReconcileOperation {
+                id: pending[0].id.clone()
+            })
+        );
+        assert!(db
+            .finish_goal_operation(&notice[0].id, &"a".repeat(64))
+            .is_err());
+        let mut stale = lease.clone();
+        stale.generation += 1;
+        assert!(db.recover_resident_repair(&repaired, &git, &stale).is_err());
+        let unrelated = file.with_file_name("draft.txt");
+        std::fs::write(&unrelated, "preserve").unwrap();
+        assert!(db.recover_resident_repair(&repaired, &git, &lease).is_err());
+        assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "preserve");
+        std::fs::remove_file(unrelated).unwrap();
+        std::fs::write(&file, "newer edit").unwrap();
+        assert!(db.recover_resident_repair(&repaired, &git, &lease).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer edit");
+        assert_eq!(db.unfinished_goal_operations().unwrap(), pending);
+        // Only the fixture restores the reviewed bytes. Recovery is read-only.
+        std::fs::write(&file, "later").unwrap();
+        db.recover_resident_repair(&repaired, &git, &lease).unwrap()
+    } else {
+        result.unwrap()
+    };
+    assert!(db.unfinished_goal_operations().unwrap().is_empty());
+    assert!(
+        matches!(db.goal_recovery_queue().unwrap().as_slice(),[Recovery::Reconcile(op)] if op.receipt.is_some())
+    );
+    db.recover_resident_repair(&repaired, &git, &lease).unwrap();
+    assert_eq!(db.pending_goal_notices(0).unwrap().len(), 2);
+    assert_eq!(db.goal_attempts(&goal.id, 1).unwrap().len(), 2);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "later");
     assert_eq!(
         std::fs::read_to_string(checkout.join("a.txt")).unwrap(),
@@ -472,6 +546,9 @@ async fn repair_handoff_is_scoped_to_the_live_writer_and_awaits_a_fresh_check() 
     let second = db.pin_reviewed_repair(&goal, &applied, &checkout).unwrap();
     assert!(db.pin_reviewed_repair(&goal, &applied, &checkout).is_err());
     assert_ne!(second, initial);
+    assert!(matches!(db.goal_recovery_queue().unwrap().as_slice(),
+        [Recovery::InspectCandidate{candidate,..}] if candidate==&second));
+    assert!(db.recover_resident_repair(&repaired, &git, &lease).is_err());
     assert!(db
         .pin_resident_candidate(&goal, &repaired, &checkout)
         .is_err());
@@ -525,6 +602,24 @@ async fn repair_handoff_is_scoped_to_the_live_writer_and_awaits_a_fresh_check() 
         )
         .unwrap();
     assert_eq!(done.rounds_used(), 1);
+    db.review_resident_bug(&goal, &repaired, &checkout, &checks)
+        .unwrap();
+    let Claim::Execute(operation) = db
+        .claim_goal_operation(
+            &repaired,
+            OperationKind::Checkpoint,
+            &lease,
+            &"c".repeat(64),
+        )
+        .unwrap()
+    else {
+        panic!("expected first checkpoint claim");
+    };
+    assert!(db
+        .review_resident_bug(&goal, &repaired, &checkout, &checks)
+        .is_err());
+    db.finish_goal_operation(&operation.id, &"d".repeat(64))
+        .unwrap();
     db.review_resident_bug(&goal, &repaired, &checkout, &checks)
         .unwrap();
 }

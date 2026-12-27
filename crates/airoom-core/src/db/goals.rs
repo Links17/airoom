@@ -1,5 +1,6 @@
 pub mod attempts;
 pub mod leases;
+pub mod progress;
 pub mod reports;
 pub mod worktrees;
 

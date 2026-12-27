@@ -398,6 +398,14 @@ async fn active_bmad_updates(
 }
 
 #[tauri::command]
+fn goal_progress(
+    state: State<'_, DesktopState>,
+    workspace_id: String,
+) -> Result<Vec<airoom_core::db::goals::progress::Progress>, String> {
+    state.runtime.goal_progress(&workspace_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn bmad_tasks(
     state: State<'_, DesktopState>,
     workspace_id: String,
@@ -1299,6 +1307,7 @@ fn main() {
             get_global_config,
             save_global_config,
             active_bmad_updates,
+            goal_progress,
             bmad_tasks,
             bmad_command,
             list_messages,

@@ -178,13 +178,17 @@ impl ConfigStore {
         Ok(())
     }
 
-    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
+    pub(crate) fn read_workspace_registry(&self) -> Result<Vec<WorkspaceInfo>> {
         let path = self.registry_path();
         if !path.exists() {
             return Ok(Vec::new());
         }
         let raw = fs::read_to_string(path)?;
-        let mut list: Vec<WorkspaceInfo> = serde_json::from_str(&raw)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
+        let mut list = self.read_workspace_registry()?;
         let mut changed = false;
         let snapshot = list.clone();
         for (idx, item) in list.iter_mut().enumerate() {

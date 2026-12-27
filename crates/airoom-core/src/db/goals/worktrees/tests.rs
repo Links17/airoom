@@ -427,3 +427,5 @@ fn gitlinks_are_not_representable_as_a_flat_checkpoint() {
     assert!(git.checkpoint(&lease).is_err());
     assert!(path.join("vendor/local.txt").exists());
 }
+
+mod proposals;

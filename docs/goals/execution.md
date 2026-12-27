@@ -19,3 +19,21 @@ For example a team could configure Codex 6.3 Astra for planning and architecture
 ## Local verification
 
 Run `cargo test --locked -p airoom-core --lib execution::tests`. Tests use an in-memory transport with synthetic identities. These checks do not verify a real CLI, external provider or device.
+
+## Reviewed text proposal
+
+The host may bind one existing tracked file to an implementation attempt through `db::goals::worktrees::provider::text_patch::Grant`. The trusted scheduler chooses the project, storage provider, lease and exact path before submitting any input. A proposal must be one JSON object. This example shows the required fields.
+
+```json
+{"version":1,"baseline":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":"src/label.txt","find":"Ready","replace":"Ready to start"}
+```
+
+Use the full pinned Git commit ID. The example uses a synthetic ID. Paths are relative, with ASCII letters, digits, underscores, hyphens and dots in components separated by forward slashes. The file must be UTF-8 text matching the baseline and index. The search string must occur exactly once, including overlapping matches. The file limit is 1 MiB before and after the edit. The response limit is 256 KiB. All strings are literal data. Extra fields, shell instructions outside the JSON, multiple edits and new files are unsupported.
+
+1. Call `Grant::bind` with the assigned implementation attempt. The grant captures the lease and initial Git checkpoint.
+2. Use the same attempt for execution. Pass its receipt to `Grant::preview`. Display the exact path, original text, proposed text and digest to the independent reviewer.
+3. Supply the digest from that separate approval to `Preview::apply`. A digest copied directly from the preview is not proof of approval. The host is responsible for authenticating the decision. Recheck the result and obtain a separate checkpoint review before exporting.
+
+Only use this path in a managed, quiescent Git checkout with a single supervised writer. The SQLite transaction fences lease reassignment. It cannot exclude unrelated filesystem writes. The host uses an atomic replacement with the original permissions. Extended attributes, ACLs and inode identity are outside this Git text contract. Do not use it on files that require such metadata. On Unix, multiple links, special mode bits and mismatched owner or group block replacement. A directory sync error after replacement returns `DurabilityUnknown`. Inspect the file before doing anything further.
+
+The proposal tests use a synthetic transport and temporary Git repositories. Run `cargo test --locked -p airoom-core --lib worktrees::tests::proposals` and `cargo test --locked -p airoom-core --lib text_patch`.

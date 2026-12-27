@@ -369,3 +369,6 @@ fn missing_flutter_config_is_not_a_pass_after_reopen() {
         assert_eq!(snapshot.checks[0].reason.as_deref(), Some(reason));
     }
 }
+
+#[path = "goals/residents.rs"]
+mod residents;

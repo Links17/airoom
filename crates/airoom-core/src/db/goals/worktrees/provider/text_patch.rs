@@ -58,6 +58,47 @@ fn read_target(
     lease: &Lease,
     path: &str,
 ) -> Result<(PathBuf, String), PatchError> {
+    inspect_target(provider, lease, path, None)
+}
+
+pub(in crate::db::goals) fn inspect_applied(
+    provider: &GitProvider<'_>,
+    lease: &Lease,
+    path: &str,
+    expected_sha256: &str,
+) -> Result<String, PatchError> {
+    if !parser::valid_path(path) {
+        return Err(PatchError::Scope);
+    }
+    let (_, text) = inspect_target(provider, lease, path, Some(expected_sha256))?;
+    Ok(text)
+}
+
+fn overlay_status(root: &std::path::Path) -> Result<String, PatchError> {
+    git(
+        root,
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored",
+            "--no-renames",
+            "--ignore-submodules=none",
+        ],
+    )
+    .map_err(workspace)
+}
+
+// The same pathname, index and metadata checks apply on both sides of
+// a write. Recovery only reads and never restores over a newer overlay.
+fn inspect_target(
+    provider: &GitProvider<'_>,
+    lease: &Lease,
+    path: &str,
+    applied: Option<&str>,
+) -> Result<(PathBuf, String), PatchError> {
     let root = provider.validate(lease).map_err(workspace)?;
     let target = root.join(path);
     if target.canonicalize().map_err(workspace)?.as_os_str() != target.as_os_str() {
@@ -94,8 +135,13 @@ fn read_target(
     if name != path || !(header.starts_with("100644 blob ") || header.starts_with("100755 blob ")) {
         return Err(PatchError::Scope);
     }
-    let oid = git(&root, ["hash-object", "--no-filters", "--", path]).map_err(workspace)?;
-    if header.split_whitespace().last() != Some(oid.as_str()) {
+    let oid = header
+        .split_whitespace()
+        .last()
+        .ok_or(PatchError::Baseline)?;
+    if applied.is_none()
+        && git(&root, ["hash-object", "--no-filters", "--", path]).map_err(workspace)? != oid
+    {
         return Err(PatchError::Baseline);
     }
     // Check the real index separately. Checkpoint capture intentionally
@@ -127,6 +173,23 @@ fn read_target(
         .map_err(|_| PatchError::Content)?;
     if text.len() > MAX_TEXT || text.contains('\0') {
         return Err(PatchError::Content);
+    }
+    if let Some(expected) = applied {
+        if format!("{:x}", Sha256::digest(text.as_bytes())) != expected {
+            return Err(PatchError::Content);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (info.mode() & 0o111 != 0) != (mode == "100755") {
+                return Err(PatchError::Scope);
+            }
+        }
+        let status = overlay_status(&root)?;
+        if status != format!(" M {path}\0") {
+            return Err(PatchError::Workspace);
+        }
+        provider.validate(lease).map_err(workspace)?;
     }
     Ok((target, text))
 }
@@ -197,6 +260,21 @@ impl Grant {
 }
 
 impl Preview {
+    pub(in crate::db::goals) fn check_repair_input(
+        &self,
+        provider: &GitProvider<'_>,
+    ) -> Result<(), PatchError> {
+        let root = provider.validate(self.lease()).map_err(workspace)?;
+        if !overlay_status(&root)?.is_empty() {
+            return Err(PatchError::Workspace);
+        }
+        Ok(())
+    }
+
+    pub(in crate::db::goals) fn lease(&self) -> &Lease {
+        &self.grant.lease
+    }
+
     pub fn before(&self) -> &str {
         &self.grant.before
     }

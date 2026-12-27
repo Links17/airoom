@@ -2,6 +2,7 @@ pub mod attempts;
 pub mod decisions;
 pub mod leases;
 pub mod plan;
+pub mod recovery;
 pub mod repair;
 pub mod repair_store;
 pub mod reports;
@@ -88,7 +89,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     decisions::migrate(conn)?;
     repair_store::migrate(conn)?;
     attempts::migrate(conn)?;
-    residents::migrate(conn)
+    residents::migrate(conn)?;
+    recovery::migrate(conn)
 }
 
 fn non_empty(value: &str) -> bool {

@@ -119,6 +119,11 @@ pub(super) fn insert_attempt(
         return Err(stale_goal());
     }
     if attempt.operation() == Operation::Implement {
+        if super::recovery::unresolved(tx, &goal.id)?.is_some() {
+            return Err(AiRoomError::InvalidInput(
+                "reconcile outstanding operation before writing".into(),
+            ));
+        }
         let taken: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM resident_writers w
              JOIN goal_attempts a ON w.trace=a.trace

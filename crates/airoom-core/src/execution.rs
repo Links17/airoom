@@ -1,5 +1,7 @@
 //! Goal-only, text-only execution. Ordinary chat and BMAD approvals stay on
 //! their existing adapters. Construct policies in the trusted supervisor.
+pub mod bridge;
+
 use crate::models::TokenUsage;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;

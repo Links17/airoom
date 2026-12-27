@@ -37,3 +37,27 @@ Use the full pinned Git commit ID. The example uses a synthetic ID. Paths are re
 Only use this path in a managed, quiescent Git checkout with a single supervised writer. The SQLite transaction fences lease reassignment. It cannot exclude unrelated filesystem writes. The host uses an atomic replacement with the original permissions. Extended attributes, ACLs and inode identity are outside this Git text contract. Do not use it on files that require such metadata. On Unix, multiple links, special mode bits and mismatched owner or group block replacement. A directory sync error after replacement returns `DurabilityUnknown`. Inspect the file before doing anything further.
 
 The proposal tests use a synthetic transport and temporary Git repositories. Run `cargo test --locked -p airoom-core --lib worktrees::tests::proposals` and `cargo test --locked -p airoom-core --lib text_patch`.
+
+## Opt-in CLI bridge
+
+`execution::bridge::CliBridge` accepts an absolute path to an explicitly trusted, single-process adapter and a per-call timeout of at most one hour. The supervisor installs and protects the adapter outside all worker directories. It must keep the executable, interpreter and selected profile configuration stable throughout the attempt. AIroom checks the executable fingerprint at construction and before each invocation. This check does not attest a remote backend. A configured chat CLI is usable only if a trusted adapter can enforce and report the protocol below.
+
+The bridge launches the executable directly in a fresh temporary directory with a cleared environment. It passes the phase and trace ID as the only two arguments. Stdin receives one UTF-8 JSON line followed by EOF. Only generation receives approved input. The requested route contains public identifiers. Any credential lookup must occur inside the trusted adapter using the assigned profile. No secrets belong in the arguments, response, trace or profile name.
+
+A synthetic probe request looks like this.
+
+```json
+{"version":1,"phase":"probe","trace":"example","requested":{"provider":"fixture","model":"v1","profile":"default"},"tools":[],"mcp":false}
+```
+
+A successful probe returns one JSON object on stdout and exits successfully.
+
+```json
+{"version":1,"phase":"probe","trace":"example","status":"ok","route":{"provider":"fixture","model":"v1","profile":"default"},"tools":[],"mcp":false,"simulated":false}
+```
+
+The generation phase uses `generate` in both messages. Its request adds an `input` string and its response adds a `text` string and a `usage` object using AIroom's TokenUsage fields. The input string and raw response each have a 1 MiB limit. Report the independently observed route on each invocation. If the provider cannot establish the backend, return a null route. Only a fully identified, approved probe allows generation.
+
+For a typed provider failure, return the same version, phase and trace with a status of `authentication`, `model_unavailable`, `quota` or `transient`. A correlated failure can still be recognized after an early stdin close or nonzero exit. Success requires a complete request write and a successful exit. Never return provider diagnostics or raw model errors. The bridge discards stderr. It requests termination of its direct child on cancellation or timeout. The adapter must not detach descendants.
+
+Run `cargo test --locked -p airoom-core --lib execution::bridge` on Unix for disposable subprocess tests. They exercise the bridge with synthetic responses and do not verify any vendor CLI or account.

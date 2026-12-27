@@ -1,6 +1,10 @@
 //! Crash recovery for host-owned operations. Only Execute permits a first
 //! call. A missing receipt always requires reconciliation by operation ID.
-//! This journal never calls a provider and stores no prompts or patch bytes.
+//! Provider calls run outside the goal transaction. The operation journal
+//! stores no prompts or patch bytes.
+mod checkpoints;
+pub(super) use checkpoints::ready as checkpoint_ready;
+pub use checkpoints::{PendingCheckpoint, RestoreRequest};
 mod journal;
 mod repair;
 
@@ -90,7 +94,8 @@ fn invalid(message: &str) -> AiRoomError {
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     journal::migrate(conn)?;
-    repair::migrate(conn)
+    repair::migrate(conn)?;
+    checkpoints::migrate(conn)
 }
 
 // The writer remains reserved until both the receipt and the host pin
@@ -100,7 +105,9 @@ pub(super) fn unresolved(conn: &Connection, goal_id: &str) -> Result<Option<Stri
         .query_row(
             "SELECT o.id FROM goal_operations o JOIN goal_attempts a ON a.trace=o.trace
          LEFT JOIN resident_writers w ON w.trace=a.trace
-         WHERE a.goal_id=?1 AND (o.receipt IS NULL OR
+         WHERE a.goal_id=?1 AND (o.receipt IS NULL OR EXISTS(
+                SELECT 1 FROM goal_checkpoints c WHERE c.operation=o.id
+                AND (c.checking_source=1 OR c.checking_target=1)) OR
             (o.kind='repair' AND w.trace IS NOT NULL AND w.candidate IS NULL))
          ORDER BY o.rowid LIMIT 1",
             [goal_id],
@@ -146,7 +153,10 @@ impl WorkspaceDb {
              JOIN goals g ON g.id=a.goal_id
              LEFT JOIN resident_writers w ON w.trace=a.trace
              LEFT JOIN goal_operations o ON o.trace=a.trace AND
-                 (o.receipt IS NULL OR (o.kind='repair' AND w.trace IS NOT NULL AND w.candidate IS NULL))
+                 (o.receipt IS NULL OR EXISTS(
+                SELECT 1 FROM goal_checkpoints c WHERE c.operation=o.id
+                AND (c.checking_source=1 OR c.checking_target=1)) OR
+                (o.kind='repair' AND w.trace IS NOT NULL AND w.candidate IS NULL))
              WHERE a.completion_json IS NULL OR (w.trace IS NOT NULL AND a.revision=g.revision)
                  OR o.id IS NOT NULL
              ORDER BY a.sequence,o.rowid"
@@ -227,6 +237,17 @@ impl WorkspaceDb {
         if kind == Kind::Repair {
             return Err(invalid("repairs need a reviewed preview"));
         }
+        self.claim_operation(trace, kind, lease, input_digest, false)
+    }
+
+    fn claim_operation(
+        &self,
+        trace: &str,
+        kind: Kind,
+        lease: &Lease,
+        input_digest: &str,
+        managed: bool,
+    ) -> Result<Claim> {
         let intent = Intent::new(trace, kind, lease, input_digest)?;
         let mut conn = self.goals_mutex()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -250,6 +271,10 @@ impl WorkspaceDb {
         let claim = journal::claim(&tx, &intent)?;
         if matches!(claim, Claim::Execute(_)) {
             super::supervision::allow_trace(&tx, trace)?;
+            checkpoint_ready(&tx, trace)?;
+        }
+        if managed {
+            checkpoints::bind(&tx, &claim, lease)?;
         }
         tx.commit()?;
         Ok(claim)
@@ -263,6 +288,15 @@ impl WorkspaceDb {
         }
         let mut conn = self.goals_mutex()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_checkpoints WHERE operation=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(invalid(
+                "managed checkpoint requires provider reconciliation",
+            ));
+        }
         let entry = journal::finish(&tx, id, &receipt_digest.to_ascii_lowercase())?;
         if entry.intent.kind == Kind::Repair {
             return Err(invalid("repair receipt requires workspace validation"));

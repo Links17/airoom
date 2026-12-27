@@ -250,5 +250,37 @@ where
         .map_err(|_| AiRoomError::Other("git output is not UTF-8".into()))
 }
 
+/// Observe a trusted local verification checkout, never a path supplied
+/// by a resident. Require a clean commit descending from the goal baseline.
+pub(super) fn review_head(path: &Path, baseline: &str) -> Result<String> {
+    let baseline = validate_sha(baseline)?;
+    let repo = path.canonicalize()?;
+    let top = PathBuf::from(git(&repo, ["rev-parse", "--show-toplevel"])?).canonicalize()?;
+    if top != repo
+        || !git(
+            &repo,
+            [
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ],
+        )?
+        .is_empty()
+    {
+        return Err(AiRoomError::Permission(
+            "verification checkout is not clean".into(),
+        ));
+    }
+    let head = git(&repo, ["rev-parse", "--verify", "HEAD"])?;
+    ensure_commit(&repo, &head)?;
+    if head == baseline || git(&repo, ["merge-base", &baseline, &head])? != baseline {
+        return Err(AiRoomError::Permission(
+            "verification needs a new descendant of the baseline".into(),
+        ));
+    }
+    Ok(head)
+}
+
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

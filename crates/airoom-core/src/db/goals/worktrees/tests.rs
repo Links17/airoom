@@ -27,7 +27,13 @@ fn commit(dir: &Path, msg: &str) {
     );
 }
 
-fn init(repo: &Path) -> (String, String) {
+pub(in crate::db::goals) fn advance_candidate(repo: &Path) {
+    fs::write(repo.join("a.txt"), "later").unwrap();
+    run(repo, &["add", "a.txt"]);
+    commit(repo, "later");
+}
+
+pub(in crate::db::goals) fn init(repo: &Path) -> (String, String) {
     fs::create_dir_all(repo).unwrap();
     run(repo, &["init", "-q"]);
     fs::write(repo.join("a.txt"), "one").unwrap();

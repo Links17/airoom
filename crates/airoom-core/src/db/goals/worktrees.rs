@@ -208,7 +208,7 @@ fn path_str(p: &Path) -> Result<String> {
         .ok_or_else(|| AiRoomError::Other("path is not UTF-8".into()))
 }
 
-fn command(cwd: &Path) -> Command {
+pub(super) fn command(cwd: &Path) -> Command {
     let mut c = Command::new("git");
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {

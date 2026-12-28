@@ -56,7 +56,11 @@ impl GitHub for Fake {
             "duplicate provider write"
         );
         assert_eq!(op.pin.evidence.len(), 2);
-        assert!(!op.pin.decisions.is_empty());
+        if r.target == "release/b" {
+            assert_eq!(op.pin.policy.required, BTreeSet::from(["c1".into()]));
+        } else {
+            assert!(!op.pin.decisions.is_empty());
+        }
         self.writes.push(op.action);
         let result = match op.action {
             Action::Publish => {
@@ -263,4 +267,110 @@ pub(super) fn exercise(
             merge_sha: "e".repeat(40)
         })
     );
+}
+
+pub(super) fn backport(
+    a: &Project,
+    b: &Batch,
+    repo: &Path,
+    allow: &backports::Allowlist,
+    r: &backports::Record,
+) {
+    use backports::Stage;
+    let mut fake = Fake::new(true);
+    let mut p = Policy {
+        route: Route {
+            repository: r.request.repository.clone(),
+            source: r.request.branch(),
+            target: r.request.target.clone(),
+            base: a.goal.spec.baseline_commit.clone(),
+            head: b.plan().candidate().sha.clone(),
+            risk: "low".into(),
+            policy_version: 1,
+        },
+        reviewer: "release-team".into(),
+        allowed: all(),
+        required: BTreeSet::from(["desktop".into()]),
+        method: MergeMethod::Queue,
+    };
+    let run =
+        |p: &Policy, f: &mut Fake| a.host.advance_backport(allow, r.request.id, b, repo, p, f);
+    assert!(run(&p, &mut fake).is_err());
+    let mut direct = p.clone();
+    direct.route.source = "goals/other".into();
+    assert!(a
+        .host
+        .advance_delivery(b, repo, &direct, &mut fake)
+        .is_err());
+    p.required = r.request.requirements.checks.clone();
+    let mut wrong = p.clone();
+    wrong.route.head = r.request.merged.clone();
+    assert!(run(&wrong, &mut fake).is_err());
+    wrong = p.clone();
+    wrong.route.target = "release/c".into();
+    assert!(run(&wrong, &mut fake).is_err());
+    assert!(fake.writes.is_empty());
+    for count in 1..=3 {
+        assert!(matches!(
+            run(&p, &mut fake).unwrap().stage,
+            Stage::Verified { .. }
+        ));
+        assert_eq!(fake.writes.len(), count);
+        fake.offline = true;
+        run(&p, &mut fake).unwrap();
+        assert_eq!(fake.writes.len(), count);
+        fake.offline = false;
+    }
+    run(&p, &mut fake).unwrap();
+    fake.review(
+        Review::Approved {
+            reviewer: p.reviewer.clone(),
+            head: p.route.head.clone(),
+        },
+        &p.route,
+    );
+    run(&p, &mut fake).unwrap();
+    assert_eq!(fake.writes.len(), 3);
+    let Remote::Pull {
+        integration: Some(i),
+        protected_rejection,
+        ..
+    } = &mut fake.remote
+    else {
+        panic!()
+    };
+    i.passed.insert("c1".into());
+    *protected_rejection = true;
+    run(&p, &mut fake).unwrap();
+    assert_eq!(fake.writes.len(), 3);
+    let Remote::Pull {
+        protected_rejection,
+        ..
+    } = &mut fake.remote
+    else {
+        panic!()
+    };
+    *protected_rejection = false;
+    run(&p, &mut fake).unwrap();
+    assert_eq!(fake.writes.len(), 4);
+    assert!(matches!(
+        run(&p, &mut fake).unwrap().stage,
+        Stage::Verified { .. }
+    ));
+    let last = fake
+        .receipts
+        .values_mut()
+        .find(|r| r.result == ResultKind::Queued)
+        .unwrap();
+    last.result = ResultKind::Integrated {
+        merge_sha: "e".repeat(40),
+    };
+    let done = run(&p, &mut fake).unwrap();
+    assert!(matches!(&done.stage,Stage::Merged{sha,..} if sha==&"e".repeat(40)));
+    assert_eq!(
+        done.merged_url().unwrap(),
+        "https://github.com/fixture/demo/pull/17"
+    );
+    assert_eq!(run(&p, &mut fake).unwrap(), done);
+    assert_eq!(fake.writes.len(), 4);
 }

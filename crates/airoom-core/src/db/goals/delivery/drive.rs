@@ -105,9 +105,21 @@ impl WorkspaceDb {
         p: &Policy,
         adapter: &mut impl GitHub,
     ) -> Result<Progress> {
+        self.advance_scoped(b, checkout, p, adapter, None)
+    }
+
+    pub(super) fn advance_scoped(
+        &self,
+        b: &Batch,
+        checkout: &Path,
+        p: &Policy,
+        adapter: &mut impl GitHub,
+        release: Option<Uuid>,
+    ) -> Result<Progress> {
         let (id, rev) = b.plan().goal();
         for _ in 0..=4 {
             let (pin, prior) = match self.with_candidate(b, checkout, p, |db, g, r| {
+                backports::require_scope(db, id, p, release)?;
                 let pin = Pin::new(db, g, r, p)?;
                 let prior = existing(db, &pin)?;
                 Ok((pin, prior))
@@ -141,6 +153,7 @@ impl WorkspaceDb {
                     return Err(invalid("delivery host lost during lookup"));
                 }
                 match self.with_candidate(b, checkout, p, |db, g, r| {
+                    backports::require_scope(db, id, p, release)?;
                     if Pin::new(db, g, r, p)? != pin {
                         return Err(invalid("decision changed during platform lookup"));
                     }

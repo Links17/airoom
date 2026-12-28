@@ -53,6 +53,32 @@ impl Scheduler<'_> {
         input: &str,
         cancel: &CancellationToken,
     ) -> Result<Receipt> {
+        if permit
+            .job
+            .unit
+            .refs
+            .iter()
+            .any(|r| r.starts_with("critique/"))
+        {
+            return Err(invalid(
+                "use the blinded critique path for this reservation",
+            ));
+        }
+        let _active = Active::begin(permit.id)?;
+        self.execute_active(host, permit, attempt, transport, input, cancel)
+            .await
+    }
+
+    // Caller holds the active guard through any follow-up receipt recording.
+    pub(super) async fn execute_active(
+        &mut self,
+        host: &WorkspaceDb,
+        permit: &Permit,
+        attempt: Attempt,
+        transport: &dyn TextTransport,
+        input: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Receipt> {
         let job = &permit.job;
         let verification = matches!(attempt.operation(), Operation::Review | Operation::Critique);
         if attempt.goal_revision() != Some((job.goal.as_str(), job.revision))
@@ -66,7 +92,6 @@ impl Scheduler<'_> {
             ));
         }
         let goal = host.goal_snapshot(&job.goal, None)?;
-        let _active = Active::begin(permit.id)?;
         self.transition(
             host,
             permit,

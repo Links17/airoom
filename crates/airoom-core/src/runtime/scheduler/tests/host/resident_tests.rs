@@ -2,7 +2,7 @@ use super::{scheduled_fixture::*, *};
 use crate::db::goals::residents::{
     Binding, BugJob, Completion, Editor, Escalation, Handoff, Mission, Role as ResidentRole,
 };
-fn resident(host: &WorkspaceDb) -> Binding {
+pub(super) fn resident(host: &WorkspaceDb) -> Binding {
     host.bind_resident(
         &Editor {
             actor: Uuid::new_v4(),
@@ -19,7 +19,7 @@ fn resident(host: &WorkspaceDb) -> Binding {
     .unwrap()
 }
 
-fn task<'a>(a: &'a Project, binding: &Binding, policy: &'a Policy) -> ResidentTask<'a> {
+pub(super) fn task<'a>(a: &'a Project, binding: &Binding, policy: &'a Policy) -> ResidentTask<'a> {
     ResidentTask {
         job: BugJob {
             owner: binding.id,
@@ -256,7 +256,7 @@ async fn replacement_consumes_a_fresh_slot_without_dropping_shared_resource_lock
 
 use crate::models::{CreateRoomInput, Message, RoutingMode, SenderKind};
 
-fn setup_room(a: &mut Project) -> String {
+pub(super) fn setup_room(a: &mut Project) -> String {
     let room = a
         .host
         .create_room(CreateRoomInput {

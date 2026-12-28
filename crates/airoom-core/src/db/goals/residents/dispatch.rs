@@ -200,12 +200,48 @@ impl WorkspaceDb {
         transport: &'a dyn TextTransport,
         cancel: &'a CancellationToken,
     ) -> impl std::future::Future<Output = Result<RepairOutput>> + Send + 'a {
-        let claim = self.claim_writer(goal, &job, Some(request), policy, None, None, |_| Ok(()));
+        let input = job.approved_input;
+        self.dispatch_bound_repair(
+            goal,
+            job,
+            request,
+            policy,
+            transport,
+            cancel,
+            None,
+            None,
+            input,
+            |_| Ok(()),
+        )
+    }
+
+    pub(crate) fn dispatch_bound_repair<'a>(
+        &'a self,
+        goal: &GoalSnapshot,
+        job: BugJob<'a>,
+        request: RepairRequest<'_>,
+        policy: &Policy,
+        transport: &'a dyn TextTransport,
+        cancel: &'a CancellationToken,
+        batch: Option<Uuid>,
+        room: Option<(&super::rooms::DispatchGrant<'_>, Uuid)>,
+        input: &'a str,
+        admit: impl FnOnce(&execution::Attempt) -> Result<()>,
+    ) -> impl std::future::Future<Output = Result<RepairOutput>> + Send + 'a {
+        let claim = self.claim_writer(
+            goal,
+            &job,
+            Some((request, batch, input)),
+            policy,
+            None,
+            room,
+            admit,
+        );
         async move {
             let (attempt, grant, host) = claim?;
             let grant = grant.ok_or_else(|| denied("missing repair grant"))?;
             let receipt = self
-                .run_claimed(attempt, job.approved_input, transport, cancel, host)
+                .run_claimed(attempt, input, transport, cancel, host)
                 .await?;
             Ok(RepairOutput {
                 db: self.clone(),
@@ -268,7 +304,7 @@ impl WorkspaceDb {
         &self,
         goal: &GoalSnapshot,
         job: &BugJob<'_>,
-        repair: Option<RepairRequest<'_>>,
+        repair: Option<(RepairRequest<'_>, Option<Uuid>, &str)>,
         policy: &Policy,
         retry: Option<supervision::Replacement<'_>>,
         room: Option<(&super::rooms::DispatchGrant<'_>, Uuid)>,
@@ -288,7 +324,12 @@ impl WorkspaceDb {
             )
             .map_err(|_| denied("resident project does not match execution policy"))?;
         admit(&attempt)?;
-        let grant = if let Some(r) = &repair {
+        // Keep the original approved room request for authorization. Only
+        // the typed repair payload is used for execution and its input digest.
+        let actual_input = repair
+            .as_ref()
+            .map_or(job.approved_input, |(_, _, input)| *input);
+        let grant = if let Some((r, _, _)) = &repair {
             if !goal.spec.allowed_scope.iter().any(|path| path == r.path)
                 || r.lease.identity.baseline != r.context.candidate
                 || review_head(r.checkout, &goal.spec.baseline_commit)? != r.context.candidate
@@ -338,13 +379,13 @@ impl WorkspaceDb {
                     }
                 }
             }
-            if let Some(request) = repair {
+            if let Some((request, batch, _)) = repair {
                 let previous = request.previous;
                 let live = load_snapshot(&tx, &goal.id, None)?;
                 if live != *goal {
                     return Err(stale_goal());
                 }
-                stage_handoff(&tx, &live, job, request, attempt.trace_id())?;
+                stage_handoff(&tx, &live, job, request, attempt.trace_id(), batch)?;
                 attempts::insert_attempt(&host, &tx, goal, &attempt)?;
                 let moved = tx.execute(
                     "UPDATE resident_writers SET trace=?1,binding_version=?2,mission_revision=?3,
@@ -373,7 +414,7 @@ impl WorkspaceDb {
                 params![goal.id,goal.revision,owner.id.to_string(),owner.version,owner.mission_revision,
                     owner.memory_revision,attempt.trace_id()])?;
             }
-            supervision::register(&tx, goal, attempt.trace_id(), job.approved_input)?;
+            supervision::register(&tx, goal, attempt.trace_id(), actual_input)?;
             super::rooms::claim(&tx, room, goal, job, attempt.trace_id())?;
             tx.commit()?;
         }
@@ -561,6 +602,7 @@ impl WorkspaceDb {
         if !current {
             return Err(stale_goal());
         }
+        super::super::verification::reconcile::require_review(&tx, &live, trace, &candidate)?;
         super::rooms::verified(&tx, trace, live.version, &candidate, &verified_checks)?;
         tx.commit()?;
         Ok(())
@@ -573,6 +615,7 @@ fn stage_handoff(
     job: &BugJob<'_>,
     request: RepairRequest<'_>,
     successor: &str,
+    batch: Option<Uuid>,
 ) -> Result<()> {
     if request.previous == successor {
         return Err(denied("successor must differ from previous writer"));
@@ -651,6 +694,14 @@ fn stage_handoff(
             "failure is not the latest independent check for the criterion",
         ));
     }
+    super::super::verification::reconcile::require_repair(
+        tx,
+        goal,
+        batch,
+        request.previous,
+        request.seq,
+        &failed,
+    )?;
     let plan = WorkspaceDb::plan_in(tx, goal, request.context)?;
     let Some(Step::Patch {
         criterion,

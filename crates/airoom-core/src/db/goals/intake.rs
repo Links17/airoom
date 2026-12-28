@@ -6,6 +6,9 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub mod feed;
+pub mod ownership;
+
 #[cfg(test)]
 mod tests;
 
@@ -25,9 +28,14 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             adapter TEXT NOT NULL,
             fingerprint TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS goal_source_links(
+            delivery TEXT PRIMARY KEY NOT NULL REFERENCES goal_source_events(delivery),
+            reference TEXT NOT NULL REFERENCES goal_source_references(reference)
+        );
         CREATE INDEX IF NOT EXISTS goal_source_history ON goal_source_events(suggestion);",
     )?;
-    Ok(())
+    feed::migrate(conn)?;
+    ownership::migrate(conn)
 }
 
 /// Constructed after authentication, never parsed from the source body.
@@ -110,7 +118,14 @@ struct Event {
     fingerprint: String,
 }
 
-fn normalize(access: &ShadowAccess<'_>, payload: Payload<'_>) -> Result<Event> {
+struct Identity {
+    adapter: &'static str,
+    reference: String,
+    origin: String,
+    delivery: String,
+}
+
+fn identity(access: &ShadowAccess<'_>) -> Result<Identity> {
     let repo = access.repository.to_ascii_lowercase();
     if !access.read
         || !access.enabled
@@ -121,7 +136,38 @@ fn normalize(access: &ShadowAccess<'_>, payload: Payload<'_>) -> Result<Event> {
         return Err(invalid("inactive or unscoped intake"));
     }
     let issue_origin = |n: u64| digest("github-issue", &[&repo, &n.to_string()]);
-    let (adapter, scope, reference, canonical, body) = match (&access.source, payload) {
+    let (adapter, scope, reference, canonical) = match &access.source {
+        VerifiedSource::GitHub { issue } if *issue > 0 => {
+            let id = issue_origin(*issue);
+            ("github", repo.as_str(), id.clone(), id)
+        }
+        VerifiedSource::Feishu {
+            tenant,
+            chat,
+            message,
+            forwarded_issue,
+        } if [*tenant, *chat, *message].into_iter().all(key) && *forwarded_issue != Some(0) => {
+            let id = digest("feishu-message", &[tenant, chat, message]);
+            (
+                "feishu",
+                *tenant,
+                id.clone(),
+                forwarded_issue.map(issue_origin).unwrap_or(id),
+            )
+        }
+        _ => return Err(invalid("invalid verified source")),
+    };
+    Ok(Identity {
+        adapter,
+        reference,
+        origin: digest("report", &[&repo, &access.audience.to_string(), &canonical]),
+        delivery: digest("delivery", &[adapter, scope, access.delivery]),
+    })
+}
+
+fn normalize(access: &ShadowAccess<'_>, payload: Payload<'_>) -> Result<Event> {
+    let id = identity(access)?;
+    let body = match (&access.source, payload) {
         (
             VerifiedSource::GitHub { issue },
             Payload::Issue {
@@ -129,16 +175,13 @@ fn normalize(access: &ShadowAccess<'_>, payload: Payload<'_>) -> Result<Event> {
                 number,
                 body,
             },
-        ) if *issue == number && number > 0 && repo.eq_ignore_ascii_case(repository) => {
-            let id = issue_origin(number);
-            ("github", repo.clone(), id.clone(), id, body)
-        }
+        ) if *issue == number && access.repository.eq_ignore_ascii_case(repository) => body,
         (
             VerifiedSource::Feishu {
                 tenant,
                 chat,
                 message,
-                forwarded_issue,
+                ..
             },
             Payload::Message {
                 tenant: t,
@@ -146,36 +189,67 @@ fn normalize(access: &ShadowAccess<'_>, payload: Payload<'_>) -> Result<Event> {
                 message: m,
                 body,
             },
-        ) if (*tenant, *chat, *message) == (t, c, m)
-            && [t, c, m].into_iter().all(key)
-            && *forwarded_issue != Some(0) =>
-        {
-            let id = digest("feishu-message", &[t, c, m]);
-            (
-                "feishu",
-                t.to_owned(),
-                id.clone(),
-                forwarded_issue.map(issue_origin).unwrap_or(id),
-                body,
-            )
-        }
+        ) if (*tenant, *chat, *message) == (t, c, m) => body,
         _ => return Err(invalid("source identity mismatch")),
     };
     if body.len() > 65536 {
         return Err(invalid("oversized synthetic event"));
     }
-    let origin = digest("report", &[&repo, &access.audience.to_string(), &canonical]);
     Ok(Event {
-        adapter,
+        adapter: id.adapter,
         reference: digest(
             "reference",
-            &[&repo, &access.audience.to_string(), &reference],
+            &[
+                &access.repository.to_ascii_lowercase(),
+                &access.audience.to_string(),
+                &id.reference,
+            ],
         ),
-        // One delivery is bound to exactly one audience. A replay cannot redirect it.
-        delivery: digest("delivery", &[adapter, &scope, access.delivery]),
-        fingerprint: digest("payload", &[&reference, &origin, body]),
-        origin,
+        delivery: id.delivery,
+        fingerprint: digest("payload", &[&id.reference, &id.origin, body]),
+        origin: id.origin,
     })
+}
+
+/// Resolve an observed report from authenticated host metadata after restart.
+/// This only proves access to the report. It grants no outbound permission.
+pub(super) fn require_report(
+    db: &Connection,
+    access: &ShadowAccess<'_>,
+    report: &str,
+) -> Result<()> {
+    let id = identity(access)?;
+    let reference = digest(
+        "reference",
+        &[
+            &access.repository.to_ascii_lowercase(),
+            &access.audience.to_string(),
+            &id.reference,
+        ],
+    );
+    let known: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_suggestions s
+        JOIN goal_source_events e ON e.suggestion=s.id
+        JOIN goal_source_links r ON r.delivery=e.delivery
+        WHERE s.id=?1 AND s.origin=?2 AND e.delivery=?3 AND r.reference=?4)",
+        params![report, id.origin, id.delivery, reference],
+        |r| r.get(0),
+    )?;
+    if !known {
+        return Err(invalid("unverified report scope"));
+    }
+    Ok(())
+}
+
+// Older shadow rows have no link until the host replays the original
+// authenticated payload. Never guess a delivery's reference from its group.
+fn bind_delivery(db: &Connection, event: &Event) -> Result<()> {
+    db.execute(
+        "INSERT INTO goal_source_links(delivery,reference)
+        VALUES(?1,?2) ON CONFLICT(delivery) DO NOTHING",
+        params![event.delivery, event.reference],
+    )?;
+    Ok(())
 }
 
 impl WorkspaceDb {
@@ -189,60 +263,67 @@ impl WorkspaceDb {
         let event = normalize(access, payload)?;
         let mut db = self.goals_mutex()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT suggestion,fingerprint FROM goal_source_events WHERE delivery=?1",
-                [&event.delivery],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((suggestion, fingerprint)) = existing {
-            if fingerprint != event.fingerprint {
-                return Err(invalid("delivery already bound"));
-            }
-            return Ok(Receipt {
-                suggestion,
-                outcome: Outcome::Replayed,
-            });
-        }
-        let new_id = Uuid::new_v4().to_string();
-        let created = tx.execute(
-            "INSERT INTO goal_suggestions(id,origin) VALUES(?1,?2) ON CONFLICT(origin) DO NOTHING",
-            params![new_id, event.origin],
-        )?;
-        let suggestion: String = tx.query_row(
-            "SELECT id FROM goal_suggestions WHERE origin=?1",
-            [&event.origin],
-            |r| r.get(0),
-        )?;
-        // New delivery IDs must not silently retarget a previously observed
-        // message, even when the host supplies different forwarding evidence.
-        tx.execute(
-            "INSERT INTO goal_source_references(reference,suggestion)
-            VALUES(?1,?2) ON CONFLICT(reference) DO NOTHING",
-            params![event.reference, suggestion],
-        )?;
-        let linked: String = tx.query_row(
-            "SELECT suggestion FROM goal_source_references WHERE reference=?1",
-            [&event.reference],
-            |r| r.get(0),
-        )?;
-        if linked != suggestion {
-            return Err(invalid("source reference already linked"));
-        }
-        tx.execute(
-            "INSERT INTO goal_source_events(delivery,suggestion,adapter,fingerprint)
-            VALUES(?1,?2,?3,?4)",
-            params![event.delivery, suggestion, event.adapter, event.fingerprint],
-        )?;
+        let receipt = observe_in(&tx, event)?;
         tx.commit()?;
-        Ok(Receipt {
-            suggestion,
-            outcome: if created == 1 {
-                Outcome::Suggested
-            } else {
-                Outcome::Linked
-            },
-        })
+        Ok(receipt)
     }
+}
+
+fn observe_in(tx: &Connection, event: Event) -> Result<Receipt> {
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT suggestion,fingerprint FROM goal_source_events WHERE delivery=?1",
+            [&event.delivery],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((suggestion, fingerprint)) = existing {
+        if fingerprint != event.fingerprint {
+            return Err(invalid("delivery already bound"));
+        }
+        bind_delivery(tx, &event)?;
+        return Ok(Receipt {
+            suggestion,
+            outcome: Outcome::Replayed,
+        });
+    }
+    let new_id = Uuid::new_v4().to_string();
+    let created = tx.execute(
+        "INSERT INTO goal_suggestions(id,origin) VALUES(?1,?2) ON CONFLICT(origin) DO NOTHING",
+        params![new_id, event.origin],
+    )?;
+    let suggestion: String = tx.query_row(
+        "SELECT id FROM goal_suggestions WHERE origin=?1",
+        [&event.origin],
+        |r| r.get(0),
+    )?;
+    // New delivery IDs must not silently retarget a previously observed
+    // message, even when the host supplies different forwarding evidence.
+    tx.execute(
+        "INSERT INTO goal_source_references(reference,suggestion)
+            VALUES(?1,?2) ON CONFLICT(reference) DO NOTHING",
+        params![event.reference, suggestion],
+    )?;
+    let linked: String = tx.query_row(
+        "SELECT suggestion FROM goal_source_references WHERE reference=?1",
+        [&event.reference],
+        |r| r.get(0),
+    )?;
+    if linked != suggestion {
+        return Err(invalid("source reference already linked"));
+    }
+    tx.execute(
+        "INSERT INTO goal_source_events(delivery,suggestion,adapter,fingerprint)
+            VALUES(?1,?2,?3,?4)",
+        params![event.delivery, suggestion, event.adapter, event.fingerprint],
+    )?;
+    bind_delivery(tx, &event)?;
+    Ok(Receipt {
+        suggestion,
+        outcome: if created == 1 {
+            Outcome::Suggested
+        } else {
+            Outcome::Linked
+        },
+    })
 }

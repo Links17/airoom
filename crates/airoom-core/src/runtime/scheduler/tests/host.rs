@@ -642,3 +642,5 @@ mod scheduled_fixture {
 mod resident_tests;
 
 mod verification;
+
+mod intake;

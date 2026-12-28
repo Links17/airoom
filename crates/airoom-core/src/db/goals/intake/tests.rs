@@ -156,3 +156,76 @@ fn delayed_forward_cannot_redirect_a_source_under_a_new_delivery_id() {
     assert_eq!(count(&db, "goal_source_references"), 1);
     assert_eq!(count(&db, "goal_source_events"), 2);
 }
+mod effects;
+
+#[test]
+fn failed_and_mixed_pages_preserve_the_cursor_and_never_launch_work() {
+    use crate::db::goals::authority::HostKind;
+    use feed::{Adapter, Failure, Feed, Scan};
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let audience = Uuid::new_v4();
+    let mut feed = Feed {
+        adapter: Adapter::GitHub,
+        repository: "org/example",
+        audience,
+        enabled: true,
+        read: true,
+    };
+    let start = db.report_cursor(&feed).unwrap();
+    let unavailable = || Scan::Failed(Failure::Unavailable);
+    assert!(db.observe_page(&feed, &start, unavailable()).is_err());
+    let host = db.acquire_goal_host(HostKind::Headless).unwrap();
+    let (failed, none) = host.observe_page(&feed, &start, unavailable()).unwrap();
+    assert!(none.is_empty());
+    assert_eq!(failed.position, start.position);
+    assert_eq!(failed.failure, Some(Failure::Unavailable));
+    let plain = || Scan::Page {
+        through: 5,
+        deliveries: vec![(github(audience), report())],
+    };
+    assert!(host.observe_page(&feed, &start, plain()).is_err());
+    let mixed = Scan::Page {
+        through: 6,
+        deliveries: vec![
+            (github(audience), report()),
+            (message(audience, Some(8)), forwarded()),
+        ],
+    };
+    assert!(host.observe_page(&feed, &failed, mixed).is_err());
+    assert_eq!(count(&db, "goal_suggestions"), 0);
+    assert_eq!(db.report_cursor(&feed).unwrap(), failed);
+    drop(host);
+    drop(db);
+    let host = open(&dir).acquire_goal_host(HostKind::Embedded).unwrap();
+    let (cursor, one) = host.observe_page(&feed, &failed, plain()).unwrap();
+    assert_eq!(one[0].outcome, Outcome::Suggested);
+    assert_eq!(cursor.position, 5);
+    assert!(cursor.failure.is_none());
+    let chat = Feed {
+        adapter: Adapter::Feishu {
+            tenant: "t",
+            chat: "c",
+        },
+        ..feed
+    };
+    assert!(host.observe_page(&chat, &start, unavailable()).is_err());
+    let chat_cursor = host.report_cursor(&chat).unwrap();
+    let (_, linked) = host
+        .observe_page(
+            &chat,
+            &chat_cursor,
+            Scan::Page {
+                through: 2,
+                deliveries: vec![(message(audience, Some(8)), forwarded())],
+            },
+        )
+        .unwrap();
+    assert_eq!(linked[0].suggestion, one[0].suggestion);
+    assert_eq!(linked[0].outcome, Outcome::Linked);
+    feed.enabled = false;
+    assert!(host.observe_page(&feed, &cursor, unavailable()).is_err());
+    assert_eq!(host.report_cursor(&feed).unwrap(), cursor);
+    assert_eq!(count(&host, "goals"), 0);
+    assert_eq!(count(&host, "goal_report_effects"), 0);
+}

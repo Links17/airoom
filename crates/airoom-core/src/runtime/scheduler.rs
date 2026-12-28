@@ -7,6 +7,7 @@ mod critique;
 pub use critique::CritiqueTask;
 mod expansion;
 mod graph;
+mod intake;
 mod launch;
 mod ledger;
 mod pins;

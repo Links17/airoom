@@ -5,6 +5,7 @@
 mod checkpoints;
 pub(super) use checkpoints::ready as checkpoint_ready;
 pub use checkpoints::{PendingCheckpoint, RestoreRequest};
+pub mod effects;
 mod journal;
 pub(super) use journal::notices;
 mod repair;
@@ -95,6 +96,7 @@ fn invalid(message: &str) -> AiRoomError {
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     journal::migrate(conn)?;
+    effects::migrate(conn)?;
     repair::migrate(conn)?;
     checkpoints::migrate(conn)
 }

@@ -55,6 +55,63 @@ impl Scheduler<'_> {
         Ok(batch)
     }
 
+    /// A platform finding is a request for an independent reproducer.
+    /// Reuse the host admission path and require a new definition for the
+    /// affected criterion. Never manufacture a failed check or reset a ledger.
+    pub fn begin_feedback_verification(
+        &self,
+        workspace: &str,
+        host: &WorkspaceDb,
+        goal: &GoalSnapshot,
+        feedback: &crate::db::goals::delivery::Feedback,
+        plan: Plan,
+        checkout: &Path,
+    ) -> Result<Batch> {
+        use crate::db::goals::delivery::FeedbackRoute;
+        check_host(self.runtime, workspace, host)?;
+        let pin = &feedback.pin;
+        let prior = host
+            .verification_batch(&goal.id, goal.revision)?
+            .ok_or_else(|| invalid("missing delivery batch"))?;
+        let i = feedback.criterion;
+        if pin.goal != goal.id
+            || pin.revision != goal.revision
+            || pin.version != goal.version
+            || prior.id() != pin.batch
+            || prior.plan().candidate() != plan.candidate()
+            || feedback.route != FeedbackRoute::Reproduce
+            || feedback.remaining == 0
+            || !host
+                .delivery_feedback(&goal.id, goal.revision)?
+                .contains(feedback)
+            || host
+                .repair_state(&goal.id, goal.revision, i)?
+                .is_some_and(|(_, l)| {
+                    l.terminal().is_some() || l.is_pending() || l.remaining() != feedback.remaining
+                })
+        {
+            return Err(invalid("stale, exhausted or unrecognized review feedback"));
+        }
+        let mut expected = prior.plan().checks().to_vec();
+        let original = expected
+            .get_mut(i)
+            .ok_or_else(|| invalid("unknown feedback criterion"))?;
+        let next = plan
+            .checks()
+            .get(i)
+            .ok_or_else(|| invalid("missing reproducer"))?;
+        if original.definition_digest == next.definition_digest {
+            return Err(invalid("feedback requires an independent reproducer"));
+        }
+        original
+            .definition_digest
+            .clone_from(&next.definition_digest);
+        if expected != plan.checks() {
+            return Err(invalid("reproducer changed unrelated requirements"));
+        }
+        self.begin_verification(workspace, host, goal, plan, Some(pin.batch), checkout)
+    }
+
     /// Join the exact reviewer and verifier results in one workspace
     /// transaction. A caller may repeat this after losing the response.
     pub fn reconcile_candidate(

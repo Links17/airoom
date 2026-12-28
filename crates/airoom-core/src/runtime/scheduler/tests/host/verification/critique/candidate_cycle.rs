@@ -74,7 +74,15 @@ async fn ux_mismatch_with_passing_technical_and_model_checks_requires_reproducti
     cycle(&["42"], true, true).await
 }
 
+mod delivery_tests;
+#[tokio::test]
+async fn delivery_lost_replies_reconcile_before_any_later_action() {
+    run_cycle(&["41", "42"], false, true, "github-merge").await;
+}
 async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
+    run_cycle(values, technical_pass, in_room, "github-pr").await
+}
+async fn run_cycle(values: &[&str], technical_pass: bool, in_room: bool, boundary: &str) {
     let (dir, rt) = setup();
     let (mut a, repo, pool) = fixture(dir.path(), &rt);
     if values[0] == "42" {
@@ -82,6 +90,9 @@ async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
         git(&repo, &["commit", "-qam", "passes technical checks"]);
     }
     let mut spec = a.goal.spec.clone();
+    if in_room {
+        spec.delivery_boundary = boundary.into();
+    }
     spec.allowed_scope = vec!["answer".into()];
     a.goal = a
         .host
@@ -392,6 +403,9 @@ async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
             assert_eq!(ledger.terminal(), Some(&Terminal::Accepted));
             assert!(report.ready_for_review());
             review.unwrap();
+            if !in_room {
+                delivery_tests::local(&a, &b, &repo);
+            }
             if in_room {
                 let progress = || access.progress(&a.goal.id, "source", 15).unwrap();
                 let current = progress();
@@ -403,6 +417,37 @@ async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
                 assert_eq!(new.trace, trace);
                 assert_eq!(new.phase, RoomPhase::Verified);
                 assert_eq!(new.evidence.len(), 2);
+                use crate::db::goals::delivery;
+                let target = delivery::Route {
+                    repository: "fixture/demo".into(),
+                    target: "integration".into(),
+                    source: "goals/repair".into(),
+                    base: a.goal.spec.baseline_commit.clone(),
+                    head: b.plan().candidate().sha.clone(),
+                    risk: "low".into(),
+                    policy_version: 1,
+                };
+                let policy = delivery::Policy {
+                    route: target.clone(),
+                    reviewer: "eng".into(),
+                    allowed: BTreeSet::from([delivery::Action::Publish]),
+                    required: BTreeSet::from(["desktop".into()]),
+                    method: delivery::MergeMethod::Queue,
+                };
+                let observation = delivery::Observation {
+                    route: target,
+                    permissions: policy.allowed.clone(),
+                    remote: delivery::Remote::NoBranch,
+                };
+                let preview = || {
+                    a.host
+                        .preview_delivery(&b, &repo, &policy, &observation)
+                        .unwrap()
+                };
+                assert_eq!(
+                    preview(),
+                    delivery::Preview::Blocked("room acceptance pending")
+                );
                 assert!(access
                     .accept_verified("source", old.event, a.goal.version, &repo, true, 15)
                     .is_err());
@@ -410,15 +455,51 @@ async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
                     .accept_verified("source", new.event, a.goal.version, &repo, true, 15)
                     .unwrap();
                 assert_eq!(progress().runs[1].phase, RoomPhase::Accepted);
-                s.begin_verification(
-                    &a.workspace,
-                    &a.host,
-                    &a.goal,
-                    plan(&a, &repo),
-                    Some(b.id()),
-                    &repo,
-                )
-                .unwrap();
+                assert_eq!(
+                    preview(),
+                    delivery::Preview::Proposed(delivery::Action::Publish)
+                );
+                delivery_tests::exercise(&a, &rt, &b, &repo, policy, boundary == "github-merge");
+                if boundary == "github-pr" {
+                    let items = a
+                        .host
+                        .delivery_feedback(&a.goal.id, a.goal.revision)
+                        .unwrap();
+                    let feedback = &items[1];
+                    let begin = |f: &delivery::Feedback, plan: Plan| {
+                        s.begin_feedback_verification(
+                            &a.workspace,
+                            &a.host,
+                            &a.goal,
+                            f,
+                            plan,
+                            &repo,
+                        )
+                    };
+                    assert!(begin(feedback, plan(&a, &repo)).is_err());
+                    let mut definitions = b.plan().checks().to_vec();
+                    definitions[0].definition_digest = digest(b"reproducer");
+                    let next = Plan::freeze(&a.goal, &repo, b"prepare-v1", definitions).unwrap();
+                    assert!(begin(&items[0], next.clone()).is_err());
+                    let new = begin(feedback, next.clone()).unwrap();
+                    assert!(begin(feedback, next).is_err());
+                    assert!(a
+                        .host
+                        .verification_status(&new)
+                        .unwrap()
+                        .missing
+                        .contains(&0));
+                } else {
+                    s.begin_verification(
+                        &a.workspace,
+                        &a.host,
+                        &a.goal,
+                        plan(&a, &repo),
+                        Some(b.id()),
+                        &repo,
+                    )
+                    .unwrap();
+                }
                 assert!(progress().runs[1].acceptance.is_none());
                 assert!(access
                     .accept_verified("source", new.event, a.goal.version, &repo, true, 15)

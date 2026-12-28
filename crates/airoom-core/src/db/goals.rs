@@ -15,6 +15,9 @@ pub mod supervision;
 pub mod verification;
 pub mod worktrees;
 
+// Optional delivery preview. No transport is initialized by this module.
+pub mod delivery;
+
 use std::sync::MutexGuard;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -100,6 +103,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     supervision::migrate(conn)?;
     authority::migrate(conn)?;
     verification::migrate(conn)?;
+    delivery::migrate(conn)?;
     commands::migrate(conn)
 }
 

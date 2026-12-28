@@ -1,0 +1,171 @@
+use super::*;
+use crate::db::goals::{
+    leases::Lease,
+    verification::{digest, verify_tree, Batch, Invocation, Plan, Report, ResultRecord, Status},
+    worktrees::provider::{GitProvider, WorkspaceProvider},
+};
+use std::path::Path;
+
+impl Scheduler<'_> {
+    fn finished_checks(&self, workspace: &str, plan: &Plan) -> Result<BTreeMap<Uuid, String>> {
+        let mut finished = BTreeMap::new();
+        for entry in self.entries()? {
+            let job = entry.job;
+            if job.workspace == workspace
+                && (job.goal.as_str(), job.revision) == plan.goal()
+                && job.unit.role == Role::Verify
+            {
+                if let State::Finished { ticket, digest, .. } = entry.state {
+                    finished.insert(ticket, digest);
+                }
+            }
+        }
+        Ok(finished)
+    }
+    /// Only settled successes can survive a change to a different check.
+    /// An unfinished or aborted check must run again in the new generation.
+    pub fn begin_verification(
+        &self,
+        workspace: &str,
+        host: &WorkspaceDb,
+        goal: &GoalSnapshot,
+        plan: Plan,
+        expected: Option<Uuid>,
+        checkout: &Path,
+    ) -> Result<Batch> {
+        check_host(self.runtime, workspace, host)?;
+        plan.check_checkout(goal, checkout)?;
+        // Serialize generation changes with settlement. A result cannot
+        // finish against a superseded batch between the two database reads.
+        let guard = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let settled = self.finished_checks(workspace, &plan)?;
+        let batch = host.install_verification(goal, plan, expected, &settled)?;
+        guard.commit()?;
+        Ok(batch)
+    }
+
+    /// Technical gate only. Review and delivery require their own checks.
+    pub fn verified_candidate(
+        &self,
+        workspace: &str,
+        host: &WorkspaceDb,
+        batch: &Batch,
+        checkout: &Path,
+    ) -> Result<Status> {
+        check_host(self.runtime, workspace, host)?;
+        let plan = batch.plan();
+        let (goal, rev) = plan.goal();
+        verify_tree(checkout, plan.candidate())?;
+        let settled = self.finished_checks(workspace, plan)?;
+        let status = host.verification_status(batch)?;
+        if !host.scheduler_ready(goal, rev)?
+            || !status.technically_passed()
+            || status
+                .records
+                .iter()
+                .any(|r| settled.get(&r.ticket) != Some(&r.evidence.digest))
+        {
+            return Err(invalid(
+                "required verification incomplete, failed or unsettled",
+            ));
+        }
+        Ok(status)
+    }
+
+    /// The host supplies the check definition and runner. Never resolve
+    /// executable code or trust a reported runtime from the candidate.
+    /// A failure still leaves the lease and charge for explicit cleanup.
+    pub fn run_verification(
+        &mut self,
+        host: &WorkspaceDb,
+        p: &Permit,
+        provider: &GitProvider<'_>,
+        batch: &Batch,
+        criterion: usize,
+        definition: &[u8],
+        run: impl FnOnce(&Path, &[u8], &Invocation) -> Result<Report>,
+    ) -> Result<(Lease, ResultRecord)> {
+        let job = &p.job;
+        let plan = batch.plan();
+        let check = plan
+            .checks()
+            .get(criterion)
+            .ok_or_else(|| invalid("unknown verification criterion"))?;
+        if job.unit.role != Role::Verify
+            || !job.unit.outputs.is_empty()
+            || !job.unit.refs.contains(&batch.reference(criterion))
+            || !job.unit.refs.contains(&plan.candidate().snapshot)
+            || plan.goal() != (job.goal.as_str(), job.revision)
+            || definition.is_empty()
+            || digest(definition) != check.definition_digest
+            || check.criterion != criterion
+        {
+            return Err(invalid(
+                "verification route, pins or trusted definition changed",
+            ));
+        }
+        check_host(self.runtime, &job.workspace, host)?;
+        let remaining = |host: &WorkspaceDb| -> Result<()> {
+            if host
+                .verification_status(batch)?
+                .records
+                .iter()
+                .any(|r| r.evidence.criterion == criterion)
+            {
+                return Err(invalid("check already recorded in this batch"));
+            }
+            Ok(())
+        };
+        remaining(host)?;
+        self.acquire_at(host, p, provider, plan.candidate().sha.clone())?;
+        let lease = self.start_checkout(host, p, provider)?;
+        let _active = launch::Active::begin(p.id)?;
+        let path = provider.validate(&lease)?;
+        verify_tree(&path, plan.candidate())?;
+        remaining(host)?;
+        host.claim_verification(batch, criterion, p.id)?;
+        let invocation = Invocation::new(batch, criterion, p.id, &lease)?;
+        let report = run(&path, definition, &invocation)?;
+        provider.validate(&lease)?;
+        verify_tree(&path, plan.candidate())?;
+        if !host.scheduler_ready(&job.goal, job.revision)? {
+            return Err(invalid("host lost verification authority"));
+        }
+        let record = host.record_verification(batch, criterion, p.id, &lease, report)?;
+        Ok((lease, record))
+    }
+}
+
+/// Only a matching technical pass can satisfy a downstream dependency.
+/// A failure, unavailable environment or interrupted run is settled aborted.
+pub(super) fn validate_result(host: &WorkspaceDb, p: &Permit, outcome: &Outcome) -> Result<()> {
+    let Outcome::Complete { digest, .. } = outcome else {
+        return Ok(());
+    };
+    if !p
+        .job
+        .unit
+        .refs
+        .iter()
+        .any(|r| r.starts_with("verification/"))
+    {
+        return Ok(());
+    }
+    let batch = host
+        .verification_batch(&p.job.goal, p.job.revision)?
+        .ok_or_else(|| invalid("verification batch missing"))?;
+    let status = host.verification_status(&batch)?;
+    if !status.records.iter().any(|r| {
+        r.ticket == p.id
+            && r.origin == batch.id()
+            && r.evidence.outcome == crate::db::goals::Outcome::Passed
+            && r.evidence.digest == *digest
+            && p.job
+                .unit
+                .refs
+                .contains(&batch.reference(r.evidence.criterion))
+    }) {
+        return Err(invalid("check failed or its evidence is stale"));
+    }
+    Ok(())
+}

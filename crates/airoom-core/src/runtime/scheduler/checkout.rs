@@ -158,6 +158,17 @@ impl Scheduler<'_> {
         p: &Permit,
         provider: &dyn WorkspaceProvider,
     ) -> Result<Lease> {
+        let baseline = host.goal_snapshot(&p.job.goal, None)?.spec.baseline_commit;
+        self.acquire_at(host, p, provider, baseline)
+    }
+
+    pub(super) fn acquire_at(
+        &mut self,
+        host: &WorkspaceDb,
+        p: &Permit,
+        provider: &dyn WorkspaceProvider,
+        baseline: String,
+    ) -> Result<Lease> {
         let _active = launch::Active::begin(p.id)?;
         let job = &p.job;
         let required = [Capability::Inspect, Capability::Release];
@@ -167,7 +178,6 @@ impl Scheduler<'_> {
         {
             return Err(invalid("workspace budget or provider capability missing"));
         }
-        let baseline = host.goal_snapshot(&job.goal, None)?.spec.baseline_commit;
         self.change_checkout(host, p, |old, phase, _| {
             if old.is_some()
                 || phase != Phase::Starting

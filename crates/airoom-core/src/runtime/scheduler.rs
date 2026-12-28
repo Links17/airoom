@@ -13,6 +13,7 @@ pub use resident::ResidentTask;
 mod resources;
 #[cfg(test)]
 mod tests;
+mod verifier;
 
 use super::AppRuntime;
 use crate::{
@@ -446,6 +447,7 @@ impl Scheduler<'_> {
         ledger::authorize(&tx, p, owner, phase)?;
         launch::check_exit(p.id)?;
         checkout::require_released(&tx, p)?;
+        verifier::validate_result(host, p, &outcome)?;
         if let Some(trace) = ledger::trace(&tx, p.id)? {
             let attempt = host
                 .goal_attempts(&p.job.goal, p.job.revision)?

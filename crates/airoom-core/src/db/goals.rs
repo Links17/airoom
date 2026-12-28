@@ -12,6 +12,7 @@ pub mod reports;
 pub mod residents;
 pub mod startup;
 pub mod supervision;
+pub mod verification;
 pub mod worktrees;
 
 use std::sync::MutexGuard;
@@ -98,6 +99,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     recovery::migrate(conn)?;
     supervision::migrate(conn)?;
     authority::migrate(conn)?;
+    verification::migrate(conn)?;
     commands::migrate(conn)
 }
 

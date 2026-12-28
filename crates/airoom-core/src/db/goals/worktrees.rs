@@ -233,7 +233,7 @@ fn command(cwd: &Path) -> Command {
     c
 }
 
-fn git<I, S>(cwd: &Path, args: I) -> Result<String>
+pub(super) fn git<I, S>(cwd: &Path, args: I) -> Result<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,

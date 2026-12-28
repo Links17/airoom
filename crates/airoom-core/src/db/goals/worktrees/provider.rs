@@ -243,7 +243,12 @@ impl WorkspaceProvider for GitProvider<'_> {
         }
         // Fence reassignment until Git succeeds. Never use --force. A Git
         // rejection leaves the lease active, including for locked worktrees.
-        let tx = self.conn.unchecked_transaction()?;
+        // Acquire the writer lock before reading. Two parallel checkouts
+        // cannot both upgrade deferred read transactions during cleanup.
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         self.validate(lease)?;
         let observed = ObservedLease {
             identity: lease.identity.clone(),

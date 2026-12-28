@@ -244,11 +244,17 @@ impl WorkspaceDb {
     }
 
     pub fn create_goal(&self, spec: GoalSpec) -> Result<GoalSnapshot> {
+        let mut guard = self.goals_mutex()?;
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let goal = Self::create_goal_in(&tx, spec)?;
+        tx.commit()?;
+        Ok(goal)
+    }
+
+    fn create_goal_in(tx: &rusqlite::Transaction<'_>, spec: GoalSpec) -> Result<GoalSnapshot> {
         validate_spec(&spec)?;
         let spec_json = serde_json::to_string(&spec)?;
         let id = uuid::Uuid::new_v4().to_string();
-        let mut guard = self.goals_mutex()?;
-        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO goals (id, version, revision) VALUES (?1, 1, 1)",
             params![id],
@@ -257,9 +263,7 @@ impl WorkspaceDb {
             "INSERT INTO goal_revisions (goal_id, revision, spec_json) VALUES (?1, 1, ?2)",
             params![id, spec_json],
         )?;
-        let snapshot = load_snapshot(&tx, &id, None)?;
-        tx.commit()?;
-        Ok(snapshot)
+        load_snapshot(tx, &id, None)
     }
 
     pub fn revise_goal(&self, id: &str, version: i64, spec: GoalSpec) -> Result<GoalSnapshot> {

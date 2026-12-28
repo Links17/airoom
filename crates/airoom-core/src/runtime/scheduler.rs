@@ -11,6 +11,8 @@ mod pins;
 mod resident;
 pub use resident::ResidentTask;
 mod resources;
+pub mod wake;
+
 #[cfg(test)]
 mod tests;
 
@@ -344,6 +346,7 @@ impl Scheduler<'_> {
                 .all(|d| done.contains(&(&j.workspace, &j.goal, j.revision, d)))
                 || !fits(&budget, j, &held)
                 || !host.scheduler_ready(&j.goal, j.revision)?
+                || !wake::eligible(host, j)?
             {
                 continue;
             }

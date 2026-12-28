@@ -578,6 +578,8 @@ fn retire_reference_waits_for_queued_and_held_refs() {
 
 mod checkout_tests;
 
+mod wake_tests;
+
 mod scheduled_fixture {
     use super::*;
     pub(super) use crate::execution::{

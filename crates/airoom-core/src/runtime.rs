@@ -28,6 +28,7 @@ use tokio::sync::broadcast;
 pub mod goal_client;
 mod goal_commands;
 pub mod goal_startup;
+pub mod scheduler;
 
 pub struct WorkspaceRuntime {
     pub info: WorkspaceInfo,

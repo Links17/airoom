@@ -183,7 +183,7 @@ impl WorkspaceDb {
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
     ) -> Result<Receipt> {
-        let (attempt, _, host) = self.claim_writer(goal, &job, None, policy, None)?;
+        let (attempt, _, host) = self.claim_writer(goal, &job, None, policy, None, |_| Ok(()))?;
         self.run_claimed(attempt, job.approved_input, transport, cancel, host)
             .await
     }
@@ -199,7 +199,7 @@ impl WorkspaceDb {
         transport: &'a dyn TextTransport,
         cancel: &'a CancellationToken,
     ) -> impl std::future::Future<Output = Result<RepairOutput>> + Send + 'a {
-        let claim = self.claim_writer(goal, &job, Some(request), policy, None);
+        let claim = self.claim_writer(goal, &job, Some(request), policy, None, |_| Ok(()));
         async move {
             let (attempt, grant, host) = claim?;
             let grant = grant.ok_or_else(|| denied("missing repair grant"))?;
@@ -228,7 +228,35 @@ impl WorkspaceDb {
         if cancel.is_cancelled() {
             return Err(denied("retry cancelled"));
         }
-        let (attempt, _, host) = self.claim_writer(goal, &job, None, policy, Some(retry))?;
+        let (attempt, _, host) =
+            self.claim_writer(goal, &job, None, policy, Some(retry), |_| Ok(()))?;
+        self.run_claimed(attempt, job.approved_input, transport, cancel, host)
+            .await
+    }
+
+    /// An opt-in scheduler must bind the exact trace produced by the same
+    /// policy pin used for the writer claim. Never run admission while holding
+    /// a workspace transaction or start a provider before both commits.
+    pub(crate) async fn dispatch_admitted(
+        &self,
+        goal: &GoalSnapshot,
+        job: BugJob<'_>,
+        policy: &Policy,
+        retry: Option<supervision::Replacement<'_>>,
+        transport: &dyn TextTransport,
+        cancel: &CancellationToken,
+        admit: impl FnOnce(&execution::Attempt) -> Result<()>,
+    ) -> Result<Receipt> {
+        if cancel.is_cancelled() {
+            return Err(denied("scheduled writer cancelled"));
+        }
+        let (attempt, _, host) = self.claim_writer(goal, &job, None, policy, retry, |attempt| {
+            admit(attempt)?;
+            if cancel.is_cancelled() {
+                return Err(denied("scheduled writer cancelled during admission"));
+            }
+            Ok(())
+        })?;
         self.run_claimed(attempt, job.approved_input, transport, cancel, host)
             .await
     }
@@ -240,6 +268,7 @@ impl WorkspaceDb {
         repair: Option<RepairRequest<'_>>,
         policy: &Policy,
         retry: Option<supervision::Replacement<'_>>,
+        admit: impl FnOnce(&execution::Attempt) -> Result<()>,
     ) -> Result<(
         execution::Attempt,
         Option<Grant>,
@@ -254,6 +283,7 @@ impl WorkspaceDb {
                 Operation::Implement,
             )
             .map_err(|_| denied("resident project does not match execution policy"))?;
+        admit(&attempt)?;
         let grant = if let Some(r) = &repair {
             if !goal.spec.allowed_scope.iter().any(|path| path == r.path)
                 || r.lease.identity.baseline != r.context.candidate

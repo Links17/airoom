@@ -105,6 +105,12 @@ fn get(conn: &Connection, output: &str) -> Result<Option<Stored>> {
     Ok(row)
 }
 
+/// Read-only reconciliation of an exact scheduler output. A released row
+/// retains its generation and identity but no longer carries an owner.
+pub(crate) fn checkout_record(conn: &Connection, output: &str) -> Result<Option<(Lease, bool)>> {
+    Ok(get(conn, output)?.map(|stored| (stored.lease, stored.state == "active")))
+}
+
 fn require_canonical_directory(raw: &str) -> Result<()> {
     let path = std::path::Path::new(raw);
     if !path.is_absolute()

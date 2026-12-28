@@ -12,7 +12,7 @@ use crate::{
 use rusqlite::{Connection, OpenFlags};
 
 impl AppRuntime {
-    fn goal_connection(&self, id: &str, flags: OpenFlags) -> Result<Connection> {
+    pub(super) fn goal_connection(&self, id: &str, flags: OpenFlags) -> Result<Connection> {
         let all = self.config_store.registered_workspaces()?;
         let missing = || AiRoomError::NotFound(format!("Goals workspace {id}"));
         let info = all.iter().find(|info| info.id == id).ok_or_else(missing)?;

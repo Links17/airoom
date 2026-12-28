@@ -10,6 +10,7 @@ struct Fake {
     offline: bool,
     criterion: usize,
     corrupt: bool,
+    edit: Option<rusqlite::Connection>,
 }
 impl Fake {
     fn new(lose: bool) -> Self {
@@ -21,6 +22,7 @@ impl Fake {
             offline: false,
             criterion: 1,
             corrupt: false,
+            edit: None,
         }
     }
     fn review(&mut self, decision: Review, route: &Route) {
@@ -43,6 +45,15 @@ impl Fake {
 }
 impl GitHub for Fake {
     fn observe(&mut self, r: &Route) -> HostResult<Observation> {
+        if let Some(db) = self.edit.take() {
+            assert_eq!(
+                db.execute(
+                    "UPDATE messages SET sender_id='other' WHERE id='source' AND sender_id IS NULL",
+                    []
+                )?,
+                1
+            );
+        }
         Ok(Observation {
             route: r.clone(),
             permissions: all(),
@@ -157,6 +168,36 @@ pub(super) fn exercise(
     let mut fake = Fake::new(merge);
     let run = |fake: &mut Fake| a.host.advance_delivery(b, repo, &p, fake).unwrap();
     if merge {
+        // A second client edits the original while the provider is being queried.
+        let client = || {
+            rt.goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .unwrap()
+        };
+        fake.edit = Some(client());
+        assert_eq!(
+            run(&mut fake),
+            Progress::Waiting(Preview::Blocked("room acceptance pending"))
+        );
+        assert!(fake.edit.is_none());
+        assert!(fake.writes.is_empty());
+        let db = client();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM goal_delivery_operations WHERE goal=?1",
+                [&a.goal.id],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.execute(
+                "UPDATE messages SET sender_id=NULL WHERE id='source' AND sender_id='other'",
+                []
+            )
+            .unwrap(),
+            1
+        );
         for (n, action) in [Action::Publish, Action::Open, Action::RequestReview]
             .into_iter()
             .enumerate()
@@ -175,6 +216,21 @@ pub(super) fn exercise(
             fake.corrupt = true;
             assert!(a.host.advance_delivery(b, repo, &p, &mut fake).is_err());
             fake.corrupt = false;
+            if action == Action::Publish {
+                // The changed request can no longer grant a new write. The
+                // original operation still has a receipt we must recover.
+                assert_eq!(db.execute("UPDATE messages SET sender_id='other' WHERE id='source' AND sender_id IS NULL", []).unwrap(), 1);
+                let blocked = Progress::Waiting(Preview::Blocked("room acceptance pending"));
+                assert_eq!(run(&mut fake), blocked);
+                let recovered = a
+                    .host
+                    .reconcile_delivery(&a.goal.id, id, &mut fake)
+                    .unwrap();
+                assert_eq!(recovered.operation.id, id);
+                assert_eq!(recovered.result(), Some(&ResultKind::Published));
+                assert_eq!(run(&mut fake), blocked);
+                assert_eq!(db.execute("UPDATE messages SET sender_id=NULL WHERE id='source' AND sender_id='other'", []).unwrap(), 1);
+            }
             assert_eq!(fake.writes.len(), n + 1);
         }
     } else {

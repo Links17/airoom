@@ -276,14 +276,12 @@ impl WorkspaceDb {
         if super::recovery::unresolved(&tx, id)?.is_some() {
             return Ok(Err(Preview::Blocked("reconcile pending actions")));
         }
-        let held: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM goal_room_runs r LEFT JOIN goal_room_intake i ON i.source=r.source
-            WHERE r.trace=?1 AND (r.accepted_event IS NULL OR r.verified_version IS NOT ?2 OR r.candidate IS NOT ?3
-            OR i.goal IS NOT ?4 OR i.revision IS NOT ?5 OR i.detached IS NOT 0))",
-            rusqlite::params![report.writer, goal.version, policy.route.head,id,revision],
-            |row| row.get(0),
-        )?;
-        if held {
+        if !super::residents::rooms::permits_delivery(
+            &tx,
+            &report.writer,
+            &goal,
+            &policy.route.head,
+        )? {
             return Ok(Err(Preview::Blocked("room acceptance pending")));
         }
         let result = f(&tx, &goal, &report)?;

@@ -188,6 +188,75 @@ fn stored(db: &Connection, source: &str) -> Result<Option<(String, Receipt)>> {
         .transpose()
 }
 
+// A supervisor can be a different actor. The original sender (including
+// a null local user) remains part of the immutable request fingerprint.
+fn original_message(db: &Connection, room: &str, source: &str) -> Result<(Option<String>, String)> {
+    let (sender, data) = db
+        .query_row(
+            "SELECT sender_id,content,attachments_json,reply_to_id,created_at FROM messages
+             WHERE id=?1 AND room_id=?2 AND sender_kind='user'",
+            params![source, room],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    (
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
+                    ),
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(denied)?;
+    if data.0.trim().is_empty() {
+        return Err(invalid("expected a project request"));
+    }
+    let bytes = serde_json::to_vec(&(room, source, &sender, data))?;
+    Ok((sender, format!("{:x}", Sha256::digest(bytes))))
+}
+
+/// Recheck room signoff in the transaction that claims the next operation.
+/// A missing intake or link must not turn a room run into an unscoped one.
+pub(in crate::db::goals) fn permits_delivery(
+    db: &Connection,
+    trace: &str,
+    goal: &crate::db::goals::GoalSnapshot,
+    head: &str,
+) -> Result<bool> {
+    let run = db
+        .query_row(
+            "SELECT r.source, live.id, i.fingerprint
+         FROM goal_room_runs r
+         LEFT JOIN goal_room_intake i ON i.source=r.source AND i.goal=?2
+            AND i.revision=?3 AND i.detached=0 AND r.accepted_event IS NOT NULL
+            AND r.verified_version=?4 AND r.candidate=?5
+         LEFT JOIN goal_rooms g ON g.goal_id=i.goal AND g.room_id=i.room
+         LEFT JOIN rooms live ON live.id=g.room_id AND live.kind='group'
+            AND live.is_paused=0
+         WHERE r.trace=?1",
+            params![trace, goal.id, goal.revision, goal.version, head],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    match run {
+        None => Ok(true), // Not a room dispatch.
+        Some((source, Some(room), Some(expected))) => match original_message(db, &room, &source) {
+            Ok((_, actual)) => Ok(actual == expected),
+            Err(AiRoomError::Permission(_) | AiRoomError::InvalidInput(_)) => Ok(false),
+            Err(e) => Err(e),
+        },
+        Some(_) => Ok(false),
+    }
+}
+
 impl Access<'_> {
     fn require(&self, db: &Connection, goal: &str, write: bool) -> Result<()> {
         if !self.member
@@ -214,40 +283,11 @@ impl Access<'_> {
     }
 
     fn source_digest(&self, db: &Connection, source: &str) -> Result<String> {
-        let (sender, digest) = self.original_message(db, source)?;
+        let (sender, digest) = original_message(db, self.room, source)?;
         if sender.as_deref() != self.actor {
             return Err(denied());
         }
         Ok(digest)
-    }
-
-    // A supervisor can be a different actor. The original sender (including
-    // a null local user) remains part of the immutable request fingerprint.
-    fn original_message(&self, db: &Connection, source: &str) -> Result<(Option<String>, String)> {
-        let (sender, data) = db
-            .query_row(
-                "SELECT sender_id,content,attachments_json,reply_to_id,created_at FROM messages
-             WHERE id=?1 AND room_id=?2 AND sender_kind='user'",
-                params![source, self.room],
-                |r| {
-                    Ok((
-                        r.get::<_, Option<String>>(0)?,
-                        (
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                            r.get::<_, String>(4)?,
-                        ),
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(denied)?;
-        if data.0.trim().is_empty() {
-            return Err(invalid("expected a project request"));
-        }
-        let bytes = serde_json::to_vec(&(self.room, source, &sender, data))?;
-        Ok((sender, format!("{:x}", Sha256::digest(bytes))))
     }
 
     /// Read-only, including during a running turn. A disconnected client can

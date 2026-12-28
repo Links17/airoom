@@ -57,6 +57,14 @@ Use the prompt ID from the pending list. Never infer it from the display text. A
 
 A new decision after signoff invalidates that signoff for the current goal revision. Independent check evidence remains available. A reply clears the pending question, but only a fresh explicit acceptance can mark the candidate accepted again. Replaying the same question or answer leaves a later signoff intact.
 
+## Recheck a request before delivery
+
+Room acceptance is one prerequisite for delivery. The host checks the original user message, room link, revision, verified head and signoff before a platform lookup and again when recording a new operation. Editing the message or changing its sender, pausing the group, or removing the message blocks new operations. Restoring the exact request in the still-linked, active room allows the host to evaluate the other checks again. Unlinking permanently detaches the old request.
+
+If a write was already claimed and the provider reply was lost, use `reconcile_delivery` with the existing operation ID. This looks up the original receipt even when the room no longer permits delivery. It cannot authorize the next write or retract an operation already in flight.
+
 ## Verification
 
 Run `cargo test --offline --locked -p airoom-core --lib room`. These tests use temporary SQLite databases, synthetic user messages and local replies. They exercise contention between independent connections, transaction rollback, reconnects, changed messages, roster changes, revoked access, revision changes and room detachment.
+
+Run `cargo test --offline --locked -p airoom-core --lib delivery_lost_replies` to simulate an edit during a platform lookup and recovery of a lost publication receipt. The provider is an in-memory fixture.

@@ -493,6 +493,49 @@ async fn run_cycle(values: &[&str], technical_pass: bool, in_room: bool, boundar
                     preview(),
                     delivery::Preview::Proposed(delivery::Action::Publish)
                 );
+                if boundary == "github-pr" {
+                    let original: String = db
+                        .query_row("SELECT content FROM messages WHERE id='source'", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap();
+                    let edit = |content: &str| {
+                        assert_eq!(
+                            db.execute(
+                                "UPDATE messages SET content=?1 WHERE id='source'",
+                                [content]
+                            )
+                            .unwrap(),
+                            1
+                        )
+                    };
+                    edit("replacement request");
+                    assert_eq!(
+                        preview(),
+                        delivery::Preview::Blocked("room acceptance pending")
+                    );
+                    edit(&original);
+                    let pause = |paused: bool| {
+                        assert_eq!(
+                            db.execute(
+                                "UPDATE rooms SET is_paused=?1 WHERE id=?2",
+                                rusqlite::params![paused, room]
+                            )
+                            .unwrap(),
+                            1
+                        )
+                    };
+                    pause(true);
+                    assert_eq!(
+                        preview(),
+                        delivery::Preview::Blocked("room acceptance pending")
+                    );
+                    pause(false);
+                    assert_eq!(
+                        preview(),
+                        delivery::Preview::Proposed(delivery::Action::Publish)
+                    );
+                }
                 delivery_tests::exercise(&a, &rt, &b, &repo, policy, boundary == "github-merge");
                 if boundary == "github-pr" {
                     let items = a

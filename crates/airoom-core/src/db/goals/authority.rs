@@ -152,8 +152,12 @@ impl WorkspaceDb {
 
     pub(crate) fn scheduler_ready(&self, goal: &str, revision: i64) -> Result<bool> {
         let conn = self.goals_mutex()?;
-        if super::current_version(&conn, goal)?.1 != revision
-            || super::supervision::settings(&conn, goal, revision)?.control
+        self.scheduler_ready_on(&conn, goal, revision)
+    }
+
+    fn scheduler_ready_on(&self, conn: &Connection, goal: &str, revision: i64) -> Result<bool> {
+        if super::current_version(conn, goal)?.1 != revision
+            || super::supervision::settings(conn, goal, revision)?.control
                 != super::supervision::Control::Running
         {
             return Ok(false);
@@ -163,7 +167,37 @@ impl WorkspaceDb {
             .host
             .as_ref()
             .ok_or_else(|| invalid("scheduler requires an execution host"))?;
-        owner.ready(&conn, goal)
+        owner.ready(conn, goal)
+    }
+
+    /// Hold the workspace writer reservation until the admission ledger
+    /// commits. No provider operation runs here and this DB is not modified.
+    /// A receipt may finish a prior export after pause or revision change,
+    /// but may never attest a different generation of the workspace.
+    pub(crate) fn with_export_lease(
+        &self,
+        lease: &super::leases::Lease,
+        starting: Option<(&str, i64)>,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let mut conn = self.goals_mutex()?;
+        let guard = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.require_intake_host(&guard)?;
+        if let Some((goal, revision)) = starting {
+            if !self.scheduler_ready_on(&guard, goal, revision)? {
+                return Err(invalid("cannot export from an inactive goal revision"));
+            }
+        }
+        super::leases::validate_lease(
+            &guard,
+            &super::leases::ObservedLease {
+                output: lease.output.clone(),
+                identity: lease.identity.clone(),
+                owner: lease.owner.clone(),
+                generation: lease.generation,
+            },
+        )?;
+        commit()
     }
 
     /// Only a live explicit host can change cross-platform ownership or

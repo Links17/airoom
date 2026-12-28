@@ -435,3 +435,5 @@ fn retired_snapshot_cannot_be_resurrected_by_splitting_an_aborted_job() {
     assert_eq!(s.entries().unwrap().len(), 1);
     assert!(s.reserve(&[a.route()]).unwrap().is_none());
 }
+
+mod receipts;

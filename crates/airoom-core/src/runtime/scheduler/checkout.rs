@@ -77,11 +77,14 @@ fn record(db: &Connection, ticket: Uuid) -> Result<Option<Checkout>> {
 }
 
 fn save(db: &Connection, p: &Permit, value: &Checkout) -> Result<()> {
-    db.execute(
+    let changed = db.execute(
         "INSERT INTO admission_checkouts(ticket,record) VALUES(?1,?2)
         ON CONFLICT(ticket) DO UPDATE SET record=excluded.record",
         params![p.id.to_string(), serde_json::to_string(value)?],
     )?;
+    if changed != 1 {
+        return Err(invalid("checkout transition was not recorded"));
+    }
     Ok(())
 }
 
@@ -122,9 +125,27 @@ impl Scheduler<'_> {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (phase, launched) = ledger::held(&tx, p)?;
         ledger::authorize(&tx, p, owner, phase)?;
-        let value = f(record(&tx, p.id)?, phase, launched)?;
-        save(&tx, p, &value)?;
-        tx.commit()?;
+        let old = record(&tx, p.id)?;
+        let confirming = matches!(old, Some(Checkout::Exporting { .. }));
+        let value = f(old, phase, launched)?;
+        let export = match &value {
+            Checkout::Exporting { lease, .. } => {
+                Some((lease, Some((p.job.goal.as_str(), p.job.revision))))
+            }
+            Checkout::Bound(lease) if confirming => Some((lease, None)),
+            _ => None,
+        };
+        let commit = || {
+            save(&tx, p, &value)?;
+            tx.commit()?;
+            Ok(())
+        };
+        if let Some((lease, starting)) = export {
+            validate_binding(p, &lease.identity.baseline, lease)?;
+            host.with_export_lease(lease, starting, commit)?;
+        } else {
+            commit()?;
+        }
         Ok(value)
     }
 

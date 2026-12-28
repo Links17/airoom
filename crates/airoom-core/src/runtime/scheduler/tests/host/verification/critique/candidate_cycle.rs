@@ -82,6 +82,9 @@ async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
         git(&repo, &["commit", "-qam", "passes technical checks"]);
     }
     let mut spec = a.goal.spec.clone();
+    if in_room {
+        spec.delivery_boundary = "github-pr".into();
+    }
     spec.allowed_scope = vec!["answer".into()];
     a.goal = a
         .host
@@ -403,6 +406,37 @@ async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
                 assert_eq!(new.trace, trace);
                 assert_eq!(new.phase, RoomPhase::Verified);
                 assert_eq!(new.evidence.len(), 2);
+                use crate::db::goals::delivery;
+                let target = delivery::Route {
+                    repository: "fixture/demo".into(),
+                    target: "integration".into(),
+                    source: "goals/repair".into(),
+                    base: a.goal.spec.baseline_commit.clone(),
+                    head: b.plan().candidate().sha.clone(),
+                    risk: "low".into(),
+                    policy_version: 1,
+                };
+                let policy = delivery::Policy {
+                    route: target.clone(),
+                    reviewer: "eng".into(),
+                    allowed: BTreeSet::from([delivery::Action::Publish]),
+                    required: BTreeSet::from(["desktop".into()]),
+                    method: delivery::MergeMethod::Queue,
+                };
+                let observation = delivery::Observation {
+                    route: target,
+                    permissions: policy.allowed.clone(),
+                    remote: delivery::Remote::NoBranch,
+                };
+                let preview = || {
+                    a.host
+                        .preview_delivery(&b, &repo, &policy, &observation)
+                        .unwrap()
+                };
+                assert_eq!(
+                    preview(),
+                    delivery::Preview::Blocked("room acceptance pending")
+                );
                 assert!(access
                     .accept_verified("source", old.event, a.goal.version, &repo, true, 15)
                     .is_err());
@@ -410,6 +444,10 @@ async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
                     .accept_verified("source", new.event, a.goal.version, &repo, true, 15)
                     .unwrap();
                 assert_eq!(progress().runs[1].phase, RoomPhase::Accepted);
+                assert_eq!(
+                    preview(),
+                    delivery::Preview::Proposed(delivery::Action::Publish)
+                );
                 s.begin_verification(
                     &a.workspace,
                     &a.host,

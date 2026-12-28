@@ -467,6 +467,28 @@ async fn run_cycle(values: &[&str], technical_pass: bool, in_room: bool, boundar
                     .accept_verified("source", new.event, a.goal.version, &repo, true, 15)
                     .unwrap();
                 assert_eq!(progress().runs[1].phase, RoomPhase::Accepted);
+                let projection = rt
+                    .desktop_goal_sync(
+                        &a.workspace,
+                        crate::runtime::goal_client::Request::RoomProgress {
+                            room: room.clone(),
+                            goal: a.goal.id.clone(),
+                            source: "source".into(),
+                        },
+                    )
+                    .unwrap();
+                let attempts = projection["runs"].as_array().unwrap();
+                assert_eq!(attempts.len(), 2);
+                assert_eq!(attempts[0]["event"], serde_json::json!(old.event));
+                assert!(attempts[0]["acceptance"].is_null());
+                assert_eq!(attempts[1]["phase"], "Accepted");
+                assert_eq!(attempts[1]["event"], serde_json::json!(new.event));
+                assert_eq!(attempts[1]["candidate"], b.plan().candidate().sha);
+                assert!(attempts[1]["acceptance"].is_string());
+                for proof in attempts[1]["evidence"].as_array().unwrap() {
+                    assert_eq!(proof["candidate"], b.plan().candidate().sha);
+                    assert_eq!(proof["outcome"], "Passed");
+                }
                 assert_eq!(
                     preview(),
                     delivery::Preview::Proposed(delivery::Action::Publish)

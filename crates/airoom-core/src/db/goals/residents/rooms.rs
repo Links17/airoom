@@ -186,6 +186,10 @@ impl Access<'_> {
 
     fn verify_source(&self, db: &Connection, source: &str, goal: &str) -> Result<String> {
         self.require(db, goal, true)?;
+        self.source_digest(db, source)
+    }
+
+    fn source_digest(&self, db: &Connection, source: &str) -> Result<String> {
         let data = db
             .query_row(
                 "SELECT content,attachments_json,reply_to_id,created_at FROM messages

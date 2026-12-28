@@ -193,6 +193,41 @@ fn uuid(s: &str) -> Result<Uuid> {
 }
 
 impl Access<'_> {
+    /// Only the authorized workspace operator may reconnect to their own
+    /// local message. Check the immutable source and live room binding in the
+    /// same snapshot as the result, including when the room is paused.
+    pub(crate) fn operator_progress(
+        &self,
+        goal: &str,
+        source: &str,
+        now_ms: i64,
+    ) -> Result<Progress> {
+        if self.actor.is_some() || self.can_request {
+            return Err(denied());
+        }
+        let mut guard = self.workspace.goals_mutex()?;
+        let tx = guard.transaction()?;
+        self.require(&tx, goal, false)?;
+        let (digest, receipt) = stored(&tx, source)?.ok_or_else(denied)?;
+        if receipt.room != self.room
+            || receipt.source != source
+            || receipt.goal != goal
+            || self.source_digest(&tx, source)? != digest
+        {
+            return Err(denied());
+        }
+        let mut progress = self.read_progress(&tx, goal, source, now_ms)?;
+        if !progress.current {
+            return Err(denied());
+        }
+        let settings = supervision::settings(&tx, goal, receipt.revision)?;
+        progress.pending.retain(|prompt| {
+            settings.control == supervision::Control::Running
+                && prompt.expires_ms.is_none_or(|t| t > now_ms)
+        });
+        Ok(progress)
+    }
+
     /// Read one coherent snapshot. Never invoke a transport or write to chat.
     /// Historical evidence remains attached to its old trace after revision.
     pub fn progress(&self, goal: &str, source: &str, now_ms: i64) -> Result<Progress> {

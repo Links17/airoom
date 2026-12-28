@@ -93,3 +93,13 @@ A trusted host can call `AppRuntime::goal_frame(workspace_id, None)` to read an 
 - The latest 256 events are retained. Replace the entire cache on a reset, including a foreign stream, a cursor ahead of the host or missing history. Receipt replay remains available after event retention expires.
 
 These local APIs require the normal workspace migrations to have run. Remote mutation permissions and execution host ownership must be established separately before exposing them to clients.
+
+## Execution authority on a local workspace
+
+A trusted embedded or headless scheduler calls `AppRuntime::acquire_goal_host` once and keeps the returned handle while serving the workspace. Clone that handle for concurrent work on independent goals. An ordinary database handle can acquire a temporary embedded lease for a recorded launch only if the workspace has no owner. Goal-bound attempts must use recorded execution or resident dispatch. A client reads frames and sends authorized commands without receiving the host handle.
+
+Each frame samples `authority`, even when the cursor is unchanged. Refresh that field on reconnect and while idle. A UI can disconnect without releasing the headless scheduler's handle. The last host handle releases its generation on clean shutdown.
+
+SQLite serializes claims. A separate local file lock tracks the owning process. Process loss leaves the exact generation and instance unconfirmed. Never steal ownership on a timeout. An operator or trusted recovery task may call `reconcile_goal_host` with the matching stamp after the lock becomes available. A missing or unreadable lock file must be investigated. Do not delete lock files to force takeover. Reconciliation preserves pending attempts and blocks new launches for their goals until completion or a verified replacement. Unrelated goals remain eligible.
+
+This protocol assumes cooperating hosts with access to the same SQLite database and local filesystem locks. SSH clients must use the server's runtime. A lock proves ownership only. It cannot establish worker health or the outcome of an external action.

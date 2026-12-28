@@ -297,8 +297,8 @@ pub async fn run_recorded(
     approved_input: &str,
     cancel: &CancellationToken,
 ) -> crate::error::Result<Receipt> {
-    db.start_goal_attempt(goal, &attempt)?;
-    let receipt = run(transport, attempt, approved_input, cancel).await;
+    let owner = db.start_goal_attempt(goal, &attempt)?;
+    let receipt = run_started(&owner, transport, attempt, approved_input, cancel).await;
     if !db.finish_goal_attempt(&receipt)? {
         return Err(crate::error::AiRoomError::InvalidInput(
             "goal revision changed during execution; receipt archived".into(),
@@ -308,6 +308,37 @@ pub async fn run_recorded(
 }
 
 pub async fn run(
+    transport: &dyn TextTransport,
+    attempt: Attempt,
+    approved_input: &str,
+    cancel: &CancellationToken,
+) -> Receipt {
+    if attempt.goal_revision().is_some() {
+        return Receipt {
+            attempt,
+            probed: None,
+            observed: None,
+            probes: 0,
+            usage: None,
+            result: Err(Failure::Unauthorized),
+        };
+    }
+    run_inner(transport, attempt, approved_input, cancel).await
+}
+
+// Goal pins can only run after their workspace transaction has committed.
+// Keep the owning capability alive across probe, generation and cancellation.
+pub(crate) async fn run_started(
+    _owner: &crate::db::goals::authority::Owner,
+    transport: &dyn TextTransport,
+    attempt: Attempt,
+    approved_input: &str,
+    cancel: &CancellationToken,
+) -> Receipt {
+    run_inner(transport, attempt, approved_input, cancel).await
+}
+
+async fn run_inner(
     transport: &dyn TextTransport,
     attempt: Attempt,
     approved_input: &str,

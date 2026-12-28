@@ -219,7 +219,7 @@ async fn completed_history_is_redacted_and_write_once_after_reopen() {
 async fn stale_start_blocks_probe_and_late_completion_stays_on_original_revision() {
     let (_dir, db, goal) = fixture();
     let pending = attempt(&goal, 1);
-    db.start_goal_attempt(&goal, &pending).unwrap();
+    let owner = db.start_goal_attempt(&goal, &pending).unwrap();
     let mut spec = goal.spec.clone();
     spec.criteria.push("another check".into());
     let next = db.revise_goal(&goal.id, goal.version, spec).unwrap();
@@ -231,7 +231,7 @@ async fn stale_start_blocks_probe_and_late_completion_stays_on_original_revision
             .is_err()
     );
     assert_eq!(local.calls.load(Ordering::SeqCst), 0);
-    let late = execution::run(&local, pending, "input", &cancel).await;
+    let late = execution::run_started(&owner, &local, pending, "input", &cancel).await;
     assert!(!db.finish_goal_attempt(&late).unwrap());
     assert!(db
         .goal_attempts(&next.id, next.revision)
@@ -266,7 +266,7 @@ async fn cancellation_is_recorded_without_any_observed_identity() {
 async fn receipt_matches_structured_pin_after_json_reformat() {
     let (_dir, db, goal) = fixture();
     let a = attempt(&goal, 1);
-    db.start_goal_attempt(&goal, &a).unwrap();
+    let owner = db.start_goal_attempt(&goal, &a).unwrap();
     let pretty = serde_json::to_string_pretty(&Pin::from(&a)).unwrap();
     db.goals_mutex()
         .unwrap()
@@ -275,8 +275,14 @@ async fn receipt_matches_structured_pin_after_json_reformat() {
             params![pretty, a.trace_id()],
         )
         .unwrap();
-    let receipt =
-        execution::run(&Local::new(false), a, "approved", &CancellationToken::new()).await;
+    let receipt = execution::run_started(
+        &owner,
+        &Local::new(false),
+        a,
+        "approved",
+        &CancellationToken::new(),
+    )
+    .await;
     assert!(db.finish_goal_attempt(&receipt).unwrap());
 }
 

@@ -1,0 +1,187 @@
+//! One local execution host per workspace. A time limit cannot establish
+//! process exit. SQLite serializes handoff and the OS releases the owner's
+//! exclusive lock even if that process never runs a destructor.
+mod journal;
+mod liveness;
+
+use super::WorkspaceDb;
+use crate::error::{AiRoomError, Result};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex, Weak};
+use uuid::Uuid;
+
+pub(super) fn migrate(conn: &Connection) -> Result<()> {
+    journal::migrate(conn)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum HostKind {
+    Embedded,
+    Headless,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Stamp {
+    pub generation: i64,
+    pub instance: Uuid,
+    pub kind: HostKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Status {
+    Available,
+    Active(Stamp),
+    Unconfirmed(Stamp),
+}
+
+fn invalid(reason: &str) -> AiRoomError {
+    AiRoomError::InvalidInput(reason.into())
+}
+
+pub(super) fn status(conn: &Connection) -> Result<Status> {
+    Ok(match journal::current(conn)? {
+        None => Status::Available,
+        Some(stamp) if matches!(liveness::held(conn, stamp.instance), Ok(true)) => {
+            Status::Active(stamp)
+        }
+        Some(stamp) => Status::Unconfirmed(stamp),
+    })
+}
+
+#[derive(Default, Clone)]
+pub(in crate::db) struct Session {
+    // Explicit host handles keep the lease while idle. Ordinary WorkspaceDb
+    // handles share only overlapping launches from this same connection.
+    host: Option<Arc<Owner>>,
+    transient: Arc<Mutex<Weak<Owner>>>,
+}
+
+pub(crate) struct Owner {
+    conn: Arc<Mutex<Connection>>,
+    stamp: Stamp,
+    lock: Option<liveness::Liveness>,
+}
+
+impl Owner {
+    fn acquire(db: &WorkspaceDb, kind: HostKind) -> Result<Arc<Self>> {
+        let mut conn = db.goals_mutex()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stamp = journal::claim(&tx, kind)?;
+        let lock = liveness::start(&tx, stamp.instance)?;
+        if let Err(err) = tx.commit() {
+            lock.remove();
+            return Err(err.into());
+        }
+        Ok(Arc::new(Self {
+            conn: db.conn.clone(),
+            stamp,
+            lock: Some(lock),
+        }))
+    }
+
+    /// Called inside the same immediate transaction that records a launch.
+    pub(super) fn check(&self, conn: &Connection, goal: &str) -> Result<()> {
+        if journal::current(conn)? != Some(self.stamp)
+            || !liveness::held(conn, self.stamp.instance)?
+        {
+            return Err(invalid("execution host changed"));
+        }
+        let blocked:bool=conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_orphaned_attempts o
+             JOIN goal_attempts a ON a.trace=o.trace WHERE a.goal_id=?1 AND a.completion_json IS NULL
+             AND NOT EXISTS(SELECT 1 FROM goal_replacements r WHERE r.previous=a.trace))",
+            [goal],|row|row.get(0))?;
+        if blocked {
+            return Err(invalid(
+                "reconcile previous host's pending attempt before dispatch",
+            ));
+        }
+        Ok(())
+    }
+
+    fn release(&self) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| invalid("host database unavailable"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        journal::clear(&tx, self.stamp)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // Failed cleanup leaves the stamp and the unlocked marker for explicit recovery.
+        if self.release().is_ok() {
+            if let Some(lock) = self.lock.take() {
+                lock.remove()
+            }
+        }
+    }
+}
+
+impl WorkspaceDb {
+    pub(crate) fn goal_host_connection(conn: Connection) -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(conn)),
+            host: Session::default(),
+        }
+    }
+
+    pub fn goal_authority(&self) -> Result<Status> {
+        let conn = self.goals_mutex()?;
+        status(&conn)
+    }
+
+    /// The caller owns this handle for the host lifetime. Do not share the
+    /// returned capability with UI readers.
+    pub fn acquire_goal_host(&self, kind: HostKind) -> Result<Self> {
+        let owner = Owner::acquire(self, kind)?;
+        Ok(Self {
+            conn: self.conn.clone(),
+            host: Session {
+                host: Some(owner),
+                ..Session::default()
+            },
+        })
+    }
+
+    pub(super) fn execution_owner(&self) -> Result<Arc<Owner>> {
+        if let Some(owner) = &self.host.host {
+            return Ok(owner.clone());
+        }
+        let mut slot = self
+            .host
+            .transient
+            .lock()
+            .map_err(|_| invalid("execution session unavailable"))?;
+        if let Some(owner) = slot.upgrade() {
+            return Ok(owner);
+        }
+        let owner = Owner::acquire(self, HostKind::Embedded)?;
+        *slot = Arc::downgrade(&owner);
+        Ok(owner)
+    }
+
+    /// Reconcile the process only. This never marks a worker stopped, accepts
+    /// output, generates a prompt or reissues a pending operation.
+    pub fn reconcile_goal_host(&self, expected: Stamp) -> Result<()> {
+        let mut conn = self.goals_mutex()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if journal::current(&tx)? != Some(expected) || liveness::held(&tx, expected.instance)? {
+            return Err(invalid("execution host is live or changed"));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO goal_orphaned_attempts(trace)
+                    SELECT trace FROM goal_attempts WHERE completion_json IS NULL",
+            [],
+        )?;
+        journal::clear(&tx, expected)?;
+        tx.commit()?;
+        liveness::cleanup(&conn, expected.instance);
+        Ok(())
+    }
+}

@@ -3,6 +3,10 @@
 use super::{goal_startup::database_path, AppRuntime};
 use crate::{
     db::goals::commands::{self, Command, Cursor, Frame, Receipt},
+    db::{
+        goals::authority::{HostKind, Stamp},
+        WorkspaceDb,
+    },
     error::{AiRoomError, Result},
 };
 use rusqlite::{Connection, OpenFlags};
@@ -31,6 +35,17 @@ impl AppRuntime {
         )?;
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(conn)
+    }
+
+    /// Trusted host API. Never return this handle through the client protocol.
+    pub fn acquire_goal_host(&self, workspace_id: &str, kind: HostKind) -> Result<WorkspaceDb> {
+        let conn = self.goal_connection(workspace_id, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        WorkspaceDb::goal_host_connection(conn).acquire_goal_host(kind)
+    }
+
+    pub fn reconcile_goal_host(&self, workspace_id: &str, stamp: Stamp) -> Result<()> {
+        let conn = self.goal_connection(workspace_id, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        WorkspaceDb::goal_host_connection(conn).reconcile_goal_host(stamp)
     }
 
     pub fn goal_frame(&self, workspace_id: &str, after: Option<&Cursor>) -> Result<Frame> {

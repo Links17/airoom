@@ -1,4 +1,5 @@
 pub mod attempts;
+pub mod authority;
 pub mod commands;
 pub mod decisions;
 pub mod leases;
@@ -96,6 +97,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     residents::migrate(conn)?;
     recovery::migrate(conn)?;
     supervision::migrate(conn)?;
+    authority::migrate(conn)?;
     commands::migrate(conn)
 }
 

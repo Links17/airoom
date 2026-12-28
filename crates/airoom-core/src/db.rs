@@ -160,6 +160,7 @@ pub fn built_in_agent_templates(language: &str) -> Vec<AgentTemplate> {
 
 #[derive(Clone)]
 pub struct WorkspaceDb {
+    host: goals::authority::Session,
     conn: Arc<Mutex<Connection>>,
 }
 
@@ -367,6 +368,7 @@ impl WorkspaceDb {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            host: Default::default(),
         };
         db.seed_defaults_if_empty(default_templates, default_max_auto_turns, language)?;
         db.upgrade_team_skills()?;

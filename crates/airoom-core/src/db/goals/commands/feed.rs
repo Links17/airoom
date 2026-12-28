@@ -19,6 +19,7 @@ pub(super) fn cursor(conn: &Connection) -> Result<Cursor> {
 
 pub(super) fn frame(conn: &Connection, after: Option<&Cursor>) -> Result<Frame> {
     let cur = cursor(conn)?;
+    let authority = super::super::authority::status(conn)?;
     if let Some(c) = after.filter(|c| c.stream == cur.stream && (0..=cur.seq).contains(&c.seq)) {
         let mut stmt = conn
             .prepare("SELECT seq,goal,version FROM goal_events WHERE seq > ?1 ORDER BY seq ASC")?;
@@ -38,6 +39,7 @@ pub(super) fn frame(conn: &Connection, after: Option<&Cursor>) -> Result<Frame> 
                 .map(|id| state(conn, id))
                 .collect::<Result<_>>()?;
             return Ok(Frame {
+                authority,
                 cursor: cur,
                 reset: false,
                 events,
@@ -55,6 +57,7 @@ pub(super) fn frame(conn: &Connection, after: Option<&Cursor>) -> Result<Frame> 
         .map(|id| state(conn, id))
         .collect::<Result<_>>()?;
     Ok(Frame {
+        authority,
         cursor: cur,
         reset: true,
         events: Vec::new(),

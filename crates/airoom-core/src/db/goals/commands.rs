@@ -67,6 +67,8 @@ pub struct State {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
+    /// Sampled on every read, even if the event cursor has not changed.
+    pub authority: super::authority::Status,
     pub cursor: Cursor,
     pub reset: bool,
     pub events: Vec<Event>,

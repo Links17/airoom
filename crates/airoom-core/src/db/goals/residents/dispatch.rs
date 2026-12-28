@@ -183,8 +183,8 @@ impl WorkspaceDb {
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
     ) -> Result<Receipt> {
-        let (attempt, _) = self.claim_writer(goal, &job, None, policy, None)?;
-        self.run_claimed(attempt, job.approved_input, transport, cancel)
+        let (attempt, _, host) = self.claim_writer(goal, &job, None, policy, None)?;
+        self.run_claimed(attempt, job.approved_input, transport, cancel, host)
             .await
     }
 
@@ -201,10 +201,10 @@ impl WorkspaceDb {
     ) -> impl std::future::Future<Output = Result<RepairOutput>> + Send + 'a {
         let claim = self.claim_writer(goal, &job, Some(request), policy, None);
         async move {
-            let (attempt, grant) = claim?;
+            let (attempt, grant, host) = claim?;
             let grant = grant.ok_or_else(|| denied("missing repair grant"))?;
             let receipt = self
-                .run_claimed(attempt, job.approved_input, transport, cancel)
+                .run_claimed(attempt, job.approved_input, transport, cancel, host)
                 .await?;
             Ok(RepairOutput {
                 db: self.clone(),
@@ -228,8 +228,8 @@ impl WorkspaceDb {
         if cancel.is_cancelled() {
             return Err(denied("retry cancelled"));
         }
-        let (attempt, _) = self.claim_writer(goal, &job, None, policy, Some(retry))?;
-        self.run_claimed(attempt, job.approved_input, transport, cancel)
+        let (attempt, _, host) = self.claim_writer(goal, &job, None, policy, Some(retry))?;
+        self.run_claimed(attempt, job.approved_input, transport, cancel, host)
             .await
     }
 
@@ -240,7 +240,12 @@ impl WorkspaceDb {
         repair: Option<RepairRequest<'_>>,
         policy: &Policy,
         retry: Option<supervision::Replacement<'_>>,
-    ) -> Result<(execution::Attempt, Option<Grant>)> {
+    ) -> Result<(
+        execution::Attempt,
+        Option<Grant>,
+        std::sync::Arc<super::super::authority::Owner>,
+    )> {
+        let host = self.execution_owner()?;
         let attempt = policy
             .pin_goal(
                 goal,
@@ -306,7 +311,7 @@ impl WorkspaceDb {
                     return Err(stale_goal());
                 }
                 stage_handoff(&tx, &live, job, request, attempt.trace_id())?;
-                attempts::insert_attempt(&tx, goal, &attempt)?;
+                attempts::insert_attempt(&host, &tx, goal, &attempt)?;
                 let moved = tx.execute(
                     "UPDATE resident_writers SET trace=?1,binding_version=?2,mission_revision=?3,
                      memory_revision=?4,candidate=NULL,check_offset=NULL
@@ -326,7 +331,7 @@ impl WorkspaceDb {
                     return Err(denied("stale repair owner"));
                 }
             } else {
-                attempts::insert_attempt(&tx, goal, &attempt)?;
+                attempts::insert_attempt(&host, &tx, goal, &attempt)?;
                 tx.execute(
                 "INSERT INTO resident_writers
                  (goal_id,revision,binding_id,binding_version,mission_revision,memory_revision,trace)
@@ -337,7 +342,7 @@ impl WorkspaceDb {
             supervision::register(&tx, goal, attempt.trace_id(), job.approved_input)?;
             tx.commit()?;
         }
-        Ok((attempt, grant))
+        Ok((attempt, grant, host))
     }
 
     async fn run_claimed(
@@ -346,9 +351,11 @@ impl WorkspaceDb {
         input: &str,
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
+        host: std::sync::Arc<super::super::authority::Owner>,
     ) -> Result<Receipt> {
         let active = supervision::activate(self, attempt.trace_id(), cancel)?;
-        let receipt = execution::run(transport, attempt, input, &active.cancel).await;
+        let receipt =
+            execution::run_started(&host, transport, attempt, input, &active.cancel).await;
         if !self.finish_goal_attempt(&receipt)? {
             return Err(stale_goal());
         }

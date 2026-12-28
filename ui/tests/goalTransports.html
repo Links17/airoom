@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Goal transport contract</title>
+<output>Running…</output>
+<script type="module">
+  const result = document.querySelector('output');
+  const mode = new URLSearchParams(location.search).get('mode');
+  const calls = [];
+  const workspaceId = 'one two';
+  const cursor = { stream: 'fixture', seq: 10 };
+  const command = { id: 'request', goal: 'goal', expected_control: 0, expected_version: 1, change: { kind: 'pause' } };
+  const assert = (condition, message) => { if (!condition) throw new Error(message); };
+  const check = (path, method, body) => {
+    assert(path === '/api/workspaces/one%20two/goal_sync', 'wrong path');
+    assert(method === 'POST', 'wrong method');
+    calls.push(JSON.parse(body));
+  };
+  try {
+    if (mode === 'desktop' || mode === 'ssh') {
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: mode === 'ssh' ? 'ssh-fixture' : 'main' } },
+        invoke: async (name, args) => {
+          if (mode === 'ssh') {
+            assert(name === 'ssh_request', 'SSH request escaped into desktop');
+            check(args.path, args.method, args.body);
+          } else {
+            assert(name === 'goal_sync' && args.workspaceId === workspaceId, 'wrong desktop command');
+            calls.push(args.request);
+          }
+          return { cursor };
+        },
+      };
+    }
+    const { api } = await import('../src/api');
+    window.fetch = async (path, options) => {
+      assert(mode === 'web', 'unexpected direct HTTP request');
+      check(path, options.method, options.body);
+      return new Response(JSON.stringify({ cursor }));
+    };
+    assert((await api.readGoals(workspaceId, cursor)).cursor.seq === 10, 'lost frame');
+    await api.submitGoal(workspaceId, command);
+    assert(JSON.stringify(calls) === JSON.stringify([{ op: 'read', after: cursor }, { op: 'submit', command }]), 'bad request or duplicate launch');
+    result.textContent = 'PASS';
+  } catch (error) {
+    result.textContent = String(error);
+    throw error;
+  }
+</script>

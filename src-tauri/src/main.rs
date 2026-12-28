@@ -398,6 +398,22 @@ async fn active_bmad_updates(
 }
 
 #[tauri::command]
+async fn goal_sync(
+    window: tauri::WebviewWindow,
+    state: State<'_, DesktopState>,
+    workspace_id: String,
+    request: airoom_core::runtime::goal_client::Request,
+) -> Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("Only the local workspace window can use desktop Goals".into());
+    }
+    let runtime = state.runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.desktop_goal_sync(&workspace_id, request).map_err(|e| e.to_string())
+    }).await.map_err(|_| "Goals task failed".to_string())?
+}
+
+#[tauri::command]
 fn goal_progress(
     state: State<'_, DesktopState>,
     workspace_id: String,
@@ -1307,6 +1323,7 @@ fn main() {
             get_global_config,
             save_global_config,
             active_bmad_updates,
+            goal_sync,
             goal_progress,
             bmad_tasks,
             bmad_command,

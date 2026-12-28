@@ -13,6 +13,7 @@
   const root = createRoot(document.getElementById('root'));
   const output = document.querySelector('output');
   const requests = [];
+  const syncReads = [];
   const pending = [];
   const sha = 'a'.repeat(40);
   const check = { candidate_sha: sha, environment: 'test', verifier_version: '1', digest: 'b'.repeat(64), artifact_ref: 'artifact://test' };
@@ -40,6 +41,17 @@
   const text = () => document.querySelector('dialog')?.innerText || '';
   const original = window.fetch;
   window.fetch = (url, options) => {
+    if (url.endsWith('/goal_sync')) {
+      const body = JSON.parse(options.body);
+      assert(body.op === 'read' && !body.command, 'opening progress must never issue a command');
+      assert(url === '/api/workspaces/one%20two/goal_sync', 'wrong workspace');
+      syncReads.push(body);
+      return Promise.resolve(new Response(JSON.stringify({
+        reset: true, cursor: {stream:'fixture',seq:1}, authority:'unconfirmed',
+        now_ms: 100, can_control:true, events: [],
+        goals: [{ id:'mobile', prompts: [{id:'q',question:'Compact layout?',expires_ms:null}] }],
+      })));
+    }
     requests.push([url, options?.method || 'GET']);
     return new Promise(resolve => pending.push(data => resolve(new Response(JSON.stringify(data)))));
   };
@@ -59,7 +71,8 @@
       button(zh ? '刷新' : 'Refresh').click();
       await waitFor(() => pending.length);
       pending.shift()([mobile]);
-      await waitFor(() => text().includes('Missing SDK'));
+      await waitFor(() => text().includes('Missing SDK') && text().includes('Compact layout?'));
+      assert(text().includes(zh ? '执行主机状态未确认' : 'Execution host unconfirmed'), 'lost host label');
       for (const label of [zh ? '已通过' : 'Passed', zh ? '未运行' : 'Not run', '#2']) {
         assert(text().includes(label), 'missing ' + label);
       }
@@ -69,6 +82,7 @@
       assert(requests.length === before + 2, 'unexpected write or duplicate read');
     }
     assert(requests.every(([url, method]) => method === 'GET' && url === '/api/workspaces/one%20two/goal_progress'), 'unexpected call');
+    assert(syncReads.length >= 2 && syncReads[0].after === null, 'missing initial sync');
     output.textContent = 'PASS';
   } catch (error) {
     output.textContent = String(error);

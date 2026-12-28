@@ -33,6 +33,7 @@ import { RightPanel, type RightPanelTab } from './components/RightPanel';
 import { resolveSearchTarget, type RoomSearchTarget } from './components/RoomSearch';
 import { Sidebar } from './components/Sidebar';
 import { SshModal } from './components/SshModal';
+import { wakeGoals } from './goalSync';
 import { desktop, passwordDenied, sshWindow, storagePrefix, type SshConnection } from './ssh';
 import { WorkspaceRail } from './components/WorkspaceRail';
 import {
@@ -795,6 +796,11 @@ export const App: React.FC = () => {
           return;
         }
 
+        if (ev.type === 'goals_changed') {
+          wakeGoals(ev.workspace_id);
+          return;
+        }
+
         if (ev.type === 'bmad_changed') {
           const notify = bmadSync.record(ev);
           setBmadUpdates(bmadSync.rooms);
@@ -931,6 +937,7 @@ export const App: React.FC = () => {
       }, (connection) => {
         if (disposed) return;
         restoreBmad();
+        wakeGoals();
         if (connection) {
           setSsh(connection);
           setSshError('');

@@ -25,6 +25,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
+pub mod goal_client;
 mod goal_commands;
 pub mod goal_startup;
 

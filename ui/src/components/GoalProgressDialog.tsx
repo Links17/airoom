@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Circle, RefreshCw, X } from 'lucide-react';
+import { createGoalSync, listenGoals, wakeGoals, type View } from '../goalSync';
 import { api } from '../api';
 import { progressSummary, type GoalProgress } from '../goalProgress';
 
@@ -20,6 +21,30 @@ export function GoalProgressDialog({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [tick, setTick] = useState(0);
+  const [live, setLive] = useState<View | null>(null);
+
+  useEffect(() => {
+    setLive(null);
+    let lastVersions: string | undefined;
+    const sync = createGoalSync(
+      (after, signal) => api.readGoals(workspaceId, after, signal),
+      view => {
+        const versions = JSON.stringify(view.goals.map(g => [g.id, g.version, g.revision]));
+        if (lastVersions !== undefined && versions !== lastVersions) setTick(t => t + 1);
+        lastVersions = versions;
+        setLive(view);
+      },
+      () => setLive(current => current && ({
+        authority: 'unconfirmed', goals: [], newPrompts: [], can_control: false,
+      })),
+    );
+    const refresh = () => { void sync.refresh(); };
+    const unlisten = listenGoals(workspaceId, refresh);
+    // Host loss and changes from a different process need no broadcast.
+    const timer = window.setInterval(refresh, 5000);
+    refresh();
+    return () => { sync.stop(); unlisten(); window.clearInterval(timer); };
+  }, [workspaceId]);
 
   useEffect(() => {
     const d = dlg.current;
@@ -71,7 +96,7 @@ export function GoalProgressDialog({
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              onClick={() => setTick((v) => v + 1)}
+              onClick={() => { setTick((v) => v + 1); wakeGoals(workspaceId); }}
               disabled={loading}
               aria-label={T.refresh}
               title={T.refresh}
@@ -91,6 +116,11 @@ export function GoalProgressDialog({
           </div>
         </header>
         <main className="max-h-[min(75vh,calc(100dvh-6rem))] [overflow-wrap:anywhere] overflow-y-auto p-4 text-sm">
+          {live?.authority === 'unconfirmed' && (
+            <p className="mb-3 rounded-md bg-amber-950/40 px-3 py-2 text-amber-200" role="status">
+              {zh ? '执行主机状态未确认，正在等待核对。' : 'Execution host unconfirmed. Awaiting reconciliation.'}
+            </p>
+          )}
           {loading ? (
             <div role="status" className="flex items-center gap-2 py-8 text-slate-300">
               <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -108,9 +138,19 @@ export function GoalProgressDialog({
             <p role="status">{T.empty}</p>
           ) : (
             <div className="space-y-6">
-              {data.map((goal) => (
-                <GoalCard key={goal.goal_id} data={goal} T={T} />
-              ))}
+              {data.map(goal => {
+                const state = live?.goals.find(g => g.id === goal.goal_id && g.revision === goal.revision);
+                return (
+                  <div key={goal.goal_id}>
+                    <GoalCard data={goal} T={T} />
+                    {state?.prompts.map(prompt => (
+                      <p key={prompt.id} className="mt-2 rounded-md bg-sky-950/50 p-2 text-sky-200">
+                        {zh ? '待决定' : 'Decision pending'} · {prompt.question}
+                      </p>
+                    ))}
+                  </div>
+                );
+              })}
             </div>
           )}
         </main>

@@ -1,3 +1,6 @@
+mod goal_transport;
+#[cfg(test)]
+pub(crate) use goal_transport::tests::assert_transport_replay;
 use crate::error::{AiRoomError, Result};
 use crate::models::{
     CreateRoomInput, FeishuConfig, GlobalConfig, RemoteServerStatus, Room, SendImageInput,
@@ -485,6 +488,14 @@ async fn handle_connection(
 
     if token.is_some_and(|token| !is_authorized(&req.headers, token)) {
         return write_json(&mut stream, 401, &json!({ "error": "Unauthorized" })).await;
+    }
+
+    if req.method == "POST" {
+        if let Some(ws) = raw_path.strip_prefix("/api/workspaces/").and_then(|p| p.strip_suffix("/goal_sync")) {
+            let id = percent_decode(ws);
+            let (status, value) = goal_transport::dispatch(runtime, id, token.is_none(), &req.body).await;
+            return write_json(&mut stream, status, &value).await;
+        }
     }
 
     if req.method == "GET" && raw_path == "/api/events" {

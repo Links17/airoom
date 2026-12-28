@@ -55,6 +55,13 @@ impl AppRuntime {
 
     pub fn apply_goal_command(&self, workspace_id: &str, command: &Command) -> Result<Receipt> {
         let mut conn = self.goal_connection(workspace_id, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        commands::apply(&mut conn, command)
+        let receipt = commands::apply(&mut conn, command)?;
+        // This is only a wakeup. Receipts may be replayed and broadcasts may lag.
+        let _ = self
+            .event_tx
+            .send(crate::models::RuntimeEvent::GoalsChanged {
+                workspace_id: workspace_id.to_owned(),
+            });
+        Ok(receipt)
     }
 }

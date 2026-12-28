@@ -1,3 +1,4 @@
+import type { Cursor, Frame, GoalCommand, GoalReceipt } from './goalSync';
 import type { GoalProgress } from './goalProgress';
 import { desktop, listenSsh, sshRequest, sshWindow, type SshConnection } from './ssh';
 import { invoke } from '@tauri-apps/api/core';
@@ -119,7 +120,26 @@ function qs(params: Record<string, string | number | null | undefined>): string 
   return s ? `?${s}` : '';
 }
 
+function goalSync<T>(
+  workspaceId: string,
+  request: { op: 'read'; after: Cursor | null } | { op: 'submit'; command: GoalCommand },
+  signal?: AbortSignal,
+) {
+  return isTauriEnv()
+    ? invoke<T>('goal_sync', { workspaceId, request })
+    : apiFetch<T>(`/api/workspaces/${encodeURIComponent(workspaceId)}/goal_sync`, {
+        method: 'POST',
+        body: JSON.stringify(request),
+        signal,
+      });
+}
+
 export const api = {
+  readGoals: (workspaceId: string, after: Cursor | null, signal?: AbortSignal) =>
+    goalSync<Frame>(workspaceId, { op: 'read', after }, signal),
+  submitGoal: (workspaceId: string, command: GoalCommand) =>
+    goalSync<GoalReceipt>(workspaceId, { op: 'submit', command }),
+
   listPlugins: () => isTauriEnv()
     ? invoke<import('./extensions').PluginInfo[]>('list_plugins')
     : apiFetch<import('./extensions').PluginInfo[]>('/api/plugins'),

@@ -1,6 +1,8 @@
 //! Shared command ledger and workspace change feed. All mutations originate
 //! at a trusted host. Reading a frame never reserves an execution slot.
 mod feed;
+mod pending;
+pub use pending::Prompt;
 mod receipts;
 use super::{
     load_snapshot, stale_goal,
@@ -61,6 +63,7 @@ pub struct State {
     pub snapshot: GoalSnapshot,
     pub settings: Settings,
     pub context: Vec<String>,
+    pub prompts: Vec<Prompt>,
     /// Durable acknowledgements only. A disconnected client must not infer liveness.
     pub dispatch: Option<Dispatch>,
 }
@@ -107,6 +110,14 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             INSERT INTO goal_events(goal,version)
                 SELECT id,version FROM goals WHERE id=OLD.goal_id AND revision=OLD.revision;
         END;
+        CREATE TRIGGER IF NOT EXISTS goal_event_decision_removed AFTER DELETE ON goal_decisions BEGIN
+            INSERT INTO goal_events(goal,version)
+                SELECT id,version FROM goals WHERE id=OLD.goal_id AND revision=OLD.revision;
+        END;
+        CREATE TRIGGER IF NOT EXISTS goal_event_deadline_removed AFTER DELETE ON goal_decision_deadlines BEGIN
+            INSERT INTO goal_events(goal,version)
+                SELECT id,version FROM goals WHERE id=OLD.goal_id AND revision=OLD.revision;
+        END;
         CREATE TRIGGER IF NOT EXISTS goal_event_retention AFTER INSERT ON goal_events BEGIN
             DELETE FROM goal_events WHERE seq<=NEW.seq-256;
         END;",
@@ -117,6 +128,16 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
         (
             "control",
             "goal_supervision",
+            "SELECT id,version FROM goals WHERE id=NEW.goal_id AND revision=NEW.revision",
+        ),
+        (
+            "decision",
+            "goal_decisions",
+            "SELECT id,version FROM goals WHERE id=NEW.goal_id AND revision=NEW.revision",
+        ),
+        (
+            "deadline",
+            "goal_decision_deadlines",
             "SELECT id,version FROM goals WHERE id=NEW.goal_id AND revision=NEW.revision",
         ),
         (
@@ -159,7 +180,9 @@ fn state(conn: &Connection, id: &str) -> Result<State> {
         Some(trace) => supervision::dispatch_in(conn, &trace)?,
         None => None,
     };
+    let prompts = pending::pending(conn, id, snapshot.revision)?;
     Ok(State {
+        prompts,
         snapshot,
         settings,
         context,

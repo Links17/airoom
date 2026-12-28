@@ -1065,6 +1065,7 @@ async fn headless_host_survives_ui_detach_and_fences_all_launch_paths() {
     let route = policy(1);
     let mut pending = Box::pin(host.dispatch_bug(&goal, job(&binding), &route, &worker, &cancel));
     assert!(futures::poll!(&mut pending).is_pending());
+    let disconnected = server.goal_frame(&info.id, None).unwrap().cursor;
     let stamp = match host.goal_authority().unwrap() {
         Status::Active(s) => s,
         _ => panic!("missing host"),
@@ -1104,6 +1105,9 @@ async fn headless_host_survives_ui_detach_and_fences_all_launch_paths() {
     worker.0.notify_one();
     let receipt = pending.await.unwrap();
     accept(&host, receipt.attempt().trace_id());
+    crate::web::assert_transport_replay(server, &info.id, disconnected).await;
+    let server = AppRuntime::with_config_store(store).unwrap();
+    assert_eq!(host.goal_attempts(&sibling.id, 1).unwrap().len(), 1);
     assert_eq!(host.goal_attempts(&goal.id, 1).unwrap().len(), 1);
     drop(host);
     assert_eq!(db.goal_authority().unwrap(), Status::Active(stamp));

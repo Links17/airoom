@@ -101,7 +101,7 @@ impl Owner {
              JOIN goal_attempts a ON a.trace=o.trace WHERE a.goal_id=?1 AND a.completion_json IS NULL
              AND NOT EXISTS(SELECT 1 FROM goal_replacements r WHERE r.previous=a.trace))",
             [goal],|row|row.get(0))?;
-        Ok(!blocked)
+        Ok(!blocked && super::intake::ownership::local(conn, goal)?)
     }
 
     fn release(&self) -> Result<()> {
@@ -164,6 +164,20 @@ impl WorkspaceDb {
             .as_ref()
             .ok_or_else(|| invalid("scheduler requires an execution host"))?;
         owner.ready(&conn, goal)
+    }
+
+    /// Only a live explicit host can change cross-platform ownership or
+    /// commit an outbound intent. Call inside the same immediate transaction.
+    pub(super) fn require_intake_host(&self, db: &Connection) -> Result<()> {
+        let owner = self
+            .host
+            .host
+            .as_ref()
+            .ok_or_else(|| invalid("explicit execution host required"))?;
+        if status(db)? != Status::Active(owner.stamp) {
+            return Err(invalid("execution host changed"));
+        }
+        Ok(())
     }
 
     pub fn goal_authority(&self) -> Result<Status> {

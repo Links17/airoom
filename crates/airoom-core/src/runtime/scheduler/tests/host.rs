@@ -12,6 +12,14 @@ struct Project {
 }
 impl Project {
     fn open(rt: &AppRuntime, root: &std::path::Path, name: &str) -> Self {
+        Self::with_baseline(rt, root, name, "b".repeat(40))
+    }
+    fn with_baseline(
+        rt: &AppRuntime,
+        root: &std::path::Path,
+        name: &str,
+        baseline_commit: String,
+    ) -> Self {
         let dir = root.join(name);
         std::fs::create_dir(&dir).unwrap();
         let info = rt.config_store.register_or_open_workspace(&dir).unwrap();
@@ -27,7 +35,7 @@ impl Project {
                 title: name.into(),
                 criteria: vec!["test".into()],
                 allowed_scope: vec!["src".into()],
-                baseline_commit: "b".repeat(40),
+                baseline_commit,
                 delivery_boundary: "local".into(),
             })
             .unwrap();
@@ -173,7 +181,15 @@ fn a_pending_mount_cannot_block_other_resources_and_exports_keep_capacity() {
     assert!(!s.references("base/u0").unwrap());
     let next = s.reserve(&routes).unwrap().unwrap();
     assert_eq!(next.job.unit.id, "u1");
-    s.observe(&a.host, &next, Phase::Running).unwrap();
+    let db = rt
+        .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap();
+    let provider = checkout_tests::fake(&db, dir.path());
+    assert!(s.observe(&a.host, &next, Phase::Running).is_err());
+    s.acquire_checkout(&a.host, &next, &provider).unwrap();
+    s.start_checkout(&a.host, &next, &provider).unwrap();
+    s.release_checkout(&a.host, &next, &provider, clean().release, true)
+        .unwrap();
     s.settle(
         &a.host,
         &next,
@@ -185,6 +201,7 @@ fn a_pending_mount_cannot_block_other_resources_and_exports_keep_capacity() {
     )
     .unwrap();
     assert!(s.references("base/u1").unwrap());
+    assert!(s.retire_reference("base/u1").is_err());
     let mut heavy = unit("new", "main", Role::Retry);
     heavy.bytes = 31;
     a.add(&mut s, &[heavy]);
@@ -588,3 +605,30 @@ fn paused_or_superseded_work_cannot_launch_or_block_an_independent_goal() {
     );
     assert!(s.reserve(&routes).unwrap().is_none());
 }
+
+#[test]
+fn retire_reference_waits_for_queued_and_held_refs() {
+    let (dir, rt) = setup();
+    let a = Project::open(&rt, dir.path(), "a");
+    let mut s = rt.goal_scheduler(budget()).unwrap();
+    let mut jobs = jobs(2, Role::Worker);
+    jobs[0].refs.push("base/v1".into());
+    jobs[1].refs.push("base/v1".into());
+
+    a.add(&mut s, &jobs[..1]);
+    assert!(s.retire_reference("base/v1").is_err());
+
+    let p = s.reserve(&[a.route()]).unwrap().unwrap();
+    s.observe(&a.host, &p, Phase::Running).unwrap();
+    assert!(s.retire_reference("base/v1").is_err());
+
+    s.settle(&a.host, &p, clean(), complete()).unwrap();
+    s.retire_reference("base/v1").unwrap();
+    s.retire_reference("base/v1").unwrap();
+
+    assert!(s
+        .submit(&a.workspace, &a.host, &a.goal, &jobs[1..])
+        .is_err());
+}
+
+mod checkout_tests;

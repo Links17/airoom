@@ -11,6 +11,11 @@ pub(super) fn init(db: &mut Connection, budget: &Budget) -> Result<()> {
            seq INTEGER PRIMARY KEY, workspace TEXT NOT NULL, goal TEXT NOT NULL,
            revision INTEGER NOT NULL, unit TEXT NOT NULL, job TEXT NOT NULL, state TEXT NOT NULL,
            UNIQUE(workspace,goal,revision,unit));
+         CREATE TABLE IF NOT EXISTS admission_retired(reference TEXT PRIMARY KEY NOT NULL);
+         CREATE TABLE IF NOT EXISTS admission_reconcilers(
+           ticket TEXT PRIMARY KEY NOT NULL, stamp TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS admission_checkouts(
+           ticket TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS admission_traces(
            ticket TEXT NOT NULL PRIMARY KEY, trace TEXT NOT NULL UNIQUE);
          CREATE TABLE IF NOT EXISTS admission_turns(
@@ -49,6 +54,7 @@ pub(super) fn plan(
 }
 
 pub(super) fn enqueue(db: &Connection, j: &Job) -> Result<()> {
+    pins::check_refs(db, &j.unit)?;
     db.execute("INSERT INTO admission_units(workspace,goal,revision,unit,job,state) VALUES(?1,?2,?3,?4,?5,?6)",
         params![j.workspace,j.goal,j.revision,j.unit.id,serde_json::to_string(j)?,serde_json::to_string(&State::Queued)?])?;
     Ok(())
@@ -116,4 +122,33 @@ pub(super) fn trace(db: &Connection, ticket: Uuid) -> Result<Option<String>> {
             |r| r.get(0),
         )
         .optional()?)
+}
+
+// An unconfirmed phase alone is not proof that this particular successor
+// observed the ticket. A second takeover must fence the previous one again.
+pub(super) fn authorize(db: &Connection, p: &Permit, owner: Stamp, phase: Phase) -> Result<()> {
+    if phase != Phase::Unconfirmed && owner == p.authority {
+        return Ok(());
+    }
+    if phase == Phase::Unconfirmed
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM admission_reconcilers WHERE ticket=?1 AND stamp=?2)",
+            params![p.id.to_string(), serde_json::to_string(&owner)?],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(());
+    }
+    Err(invalid(
+        "successor must first reconcile the original ticket",
+    ))
+}
+
+pub(super) fn reconcile(db: &Connection, p: &Permit, owner: Stamp) -> Result<()> {
+    db.execute(
+        "INSERT INTO admission_reconcilers(ticket,stamp) VALUES(?1,?2)
+        ON CONFLICT(ticket) DO UPDATE SET stamp=excluded.stamp",
+        params![p.id.to_string(), serde_json::to_string(&owner)?],
+    )?;
+    Ok(())
 }

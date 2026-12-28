@@ -5,9 +5,9 @@ use tokio_util::sync::CancellationToken;
 // Negative evidence only. Absence from this process never releases a ticket.
 // The durable ledger and the workspace authority still gate every transition.
 static IN_FLIGHT: std::sync::Mutex<BTreeSet<Uuid>> = std::sync::Mutex::new(BTreeSet::new());
-struct Active(Uuid);
+pub(super) struct Active(Uuid);
 impl Active {
-    fn begin(ticket: Uuid) -> Result<Self> {
+    pub(super) fn begin(ticket: Uuid) -> Result<Self> {
         if !IN_FLIGHT
             .lock()
             .map_err(|_| invalid("launch registry unavailable"))?
@@ -67,7 +67,7 @@ impl Scheduler<'_> {
         }
         let goal = host.goal_snapshot(&job.goal, None)?;
         let _active = Active::begin(permit.id)?;
-        self.transition(host, permit, Phase::Running, Some(attempt.trace_id()))?;
+        self.transition(host, permit, Phase::Running, Some(attempt.trace_id()), None)?;
         execution::run_recorded(host, &goal, transport, attempt, input, cancel).await
     }
 }

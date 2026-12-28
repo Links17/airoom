@@ -2,10 +2,12 @@
 //! covers one attempt, including nested work and verification. Reservations
 //! survive dropped handles. Neither an elapsed timeout nor a failed probe is
 //! evidence that a process or mount has disappeared.
+pub mod checkout;
 mod expansion;
 mod graph;
 mod launch;
 mod ledger;
+mod pins;
 mod resources;
 #[cfg(test)]
 mod tests;
@@ -266,12 +268,7 @@ impl Scheduler<'_> {
     }
 
     pub fn references(&self, key: &str) -> Result<bool> {
-        Ok(self.entries()?.iter().any(|e| {
-            matches!(
-                e.state,
-                State::Queued | State::Held { .. } | State::Finished { retained: true, .. }
-            ) && e.job.unit.refs.iter().any(|r| r == key)
-        }))
+        pins::pinned(&self.db, key)
     }
 
     /// Poll with all active workspace capabilities. Workspaces with fewer
@@ -359,7 +356,7 @@ impl Scheduler<'_> {
     /// Starting is not permission to run after a restart. Consume once
     /// immediately before launch and recheck both authority and goal state.
     pub fn observe(&mut self, host: &WorkspaceDb, p: &Permit, next: Phase) -> Result<()> {
-        self.transition(host, p, next, None)
+        self.transition(host, p, next, None, None)
     }
 
     fn transition(
@@ -368,16 +365,17 @@ impl Scheduler<'_> {
         p: &Permit,
         next: Phase,
         trace: Option<&str>,
+        binding: Option<&crate::db::goals::leases::Lease>,
     ) -> Result<()> {
         let owner = check_host(self.runtime, &p.job.workspace, host)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (old, launched) = ledger::held(&tx, p)?;
-        if owner != p.authority && next != Phase::Unconfirmed && old != Phase::Unconfirmed {
-            return Err(invalid(
-                "successor must first reconcile the original ticket",
-            ));
+        if next == Phase::Unconfirmed {
+            ledger::reconcile(&tx, p, owner)?;
+        } else {
+            ledger::authorize(&tx, p, owner, old)?;
         }
         match next {
             Phase::Starting => return Err(invalid("cannot reset a reservation")),
@@ -389,6 +387,9 @@ impl Scheduler<'_> {
                 return Err(invalid("stale or already launched ticket"))
             }
             _ => {}
+        }
+        if next == Phase::Running {
+            checkout::require_ready(&tx, p, binding)?;
         }
         if let Some(trace) = trace {
             tx.execute(
@@ -418,27 +419,14 @@ impl Scheduler<'_> {
         outcome: Outcome,
     ) -> Result<()> {
         let owner = check_host(self.runtime, &p.job.workspace, host)?;
-        let r = proof.release;
-        if !r.writer_stopped
-            || !r.handoff_preserved
-            || !r.workspace_clean
-            || !proof.mounts_gone
-            || !proof.exports_settled
-        {
-            return Err(invalid(
-                "termination, handoff, exports and workspace cleanup must all be confirmed",
-            ));
-        }
+        checkout::authorize_release(proof)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (phase, launched) = ledger::held(&tx, p)?;
-        if owner != p.authority && phase != Phase::Unconfirmed {
-            return Err(invalid(
-                "successor must first reconcile the original ticket",
-            ));
-        }
+        ledger::authorize(&tx, p, owner, phase)?;
         launch::check_exit(p.id)?;
+        checkout::require_released(&tx, p)?;
         if let Some(trace) = ledger::trace(&tx, p.id)? {
             let completion = host
                 .goal_attempts(&p.job.goal, p.job.revision)?

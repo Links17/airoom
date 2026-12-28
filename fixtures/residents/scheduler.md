@@ -22,6 +22,16 @@ Call `AppRuntime::goal_scheduler` with a `Budget`. All connections using this gl
 
 ## Current integration boundary
 
-Text execution is available through the scheduler API. The existing resident launch paths are not automatically converted to scheduled execution. Provider-backed allocation, mount inspection, release and garbage collection still need a reconciler. The host must never manufacture cleanup evidence from a timeout. No real mount or device is required by the scheduler tests.
+Text execution is available through the scheduler API. The existing resident launch paths are not automatically converted to scheduled execution. The supervised checkout path supports local Git and registered lease providers. Real mount inspection and physical garbage collection remain outside this API. The host must never manufacture cleanup evidence from a timeout. No real mount or device is required by the scheduler tests.
 
 Run the isolated checks with `cargo test --locked --offline -p airoom-core --lib runtime::scheduler`. The tests simulate reservations for 30 workers and 20 verifiers across projects, a nested 51st request, process and scheduler restarts, resource conflicts, rollback, failed unmounts and a real recorded attempt using an in-process transport.
+
+## Checkout and snapshot lifecycle
+
+For a provider-backed job, reserve at least one workspace seat in `mounts` and a positive storage estimate in `bytes`. This deliberately charges a Git worktree as a logical seat even though Git creates no OS mount. The provider must use the registered workspace's lease database and an isolated checkout directory. A real mount provider would also need independent mount inspection and feasibility measurements.
+
+1. Call `acquire_checkout` once. The scheduler records intent before calling the provider. The exact ticket determines the lease output and owner. The goal supplies the baseline. Wait for `start_checkout` before starting a writer. It revalidates the registered lease, generation, authority, provider and path. A plain `observe(Running)` cannot launch a reserved checkout.
+2. Before exporting a reviewed checkpoint, call `begin_export` and persist the returned operation ID with the handoff. Confirm the exact operation and digest with `confirm_export` only after independently verifying durable handoff. An earlier acknowledgement for the same digest cannot settle another export.
+3. Stop the writer, preserve its evidence and confirm exports. Call `release_checkout` with supervisor proof. The scheduler checks that the provider retired the same lease and removed the directory. A dirty, locked or missing checkout must be inspected. A failed release keeps its charge. Settle separately after confirming actual unmounts.
+4. On interruption, inspect `checkout_status`. Fence the old process and its operations before recording `Unconfirmed` with the current host. Each successor must do this itself. Use `reconcile_checkout` to recover a lost lease or release acknowledgement. If acquisition left no lease record, inspect the pool for partial allocations and supply explicit cleanup evidence. No retry is implied by an empty database lookup.
+5. Use immutable generation-specific keys in `refs`. Calling `retire_reference` commits a permanent tombstone only when this ledger has no queued, held or retained consumer. Submissions and splits cannot reuse the retired key. This operation never deletes files. Physical collection also requires checking external pins, pending exports and actual provider state.

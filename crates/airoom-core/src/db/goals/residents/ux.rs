@@ -4,8 +4,13 @@ use crate::error::{AiRoomError, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 mod gate;
+mod scope;
+mod visual;
 pub(super) use gate::migrate;
 pub use gate::{Policy, Review};
+pub(in crate::db::goals) use scope::{check_patch, writer};
+pub(in crate::db::goals) use visual::require_visual;
+pub use visual::{Capture, VisualReport};
 mod render;
 #[cfg(test)]
 mod tests;

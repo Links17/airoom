@@ -1,6 +1,7 @@
 use super::super::super::resident_tests::setup_room;
 use super::*;
 use crate::db::goals::residents::rooms::{Access, DispatchGrant, Phase as RoomPhase};
+use crate::db::goals::residents::ux::{Capture, VisualReport};
 use crate::db::goals::{
     plan::Condition, repair::Terminal, reports::Expected, residents::Verification,
     verification::reconcile::Action, worktrees::provider::WorkspaceProvider,
@@ -68,9 +69,18 @@ async fn room_repair_keeps_both_runs_and_requires_a_new_signoff() {
     cycle(&["41", "42"], false, true).await
 }
 
+#[tokio::test]
+async fn ux_mismatch_with_passing_technical_and_model_checks_requires_reproduction() {
+    cycle(&["42"], true, true).await
+}
+
 async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
     let (dir, rt) = setup();
     let (mut a, repo, pool) = fixture(dir.path(), &rt);
+    if values[0] == "42" {
+        std::fs::write(repo.join("answer"), "42").unwrap();
+        git(&repo, &["commit", "-qam", "passes technical checks"]);
+    }
     let mut spec = a.goal.spec.clone();
     spec.allowed_scope = vec!["answer".into()];
     a.goal = a
@@ -115,7 +125,11 @@ async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
     let provider = GitProvider::new(&db, &repo, &pool);
     let worker = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
     worker.0.notify_one();
-    a.add(&mut s, &jobs(1, Role::Worker));
+    let mut units = jobs(1, Role::Worker);
+    units[0].outputs = vec!["answer".into()];
+    let design =
+        in_room.then(|| super::super::super::design_tests::approved(&mut s, &a, &units[0]));
+    a.add(&mut s, &units);
     let p = s.reserve(&[a.route()]).unwrap().unwrap();
     let receipt = match &grant {
         Some(g) => {
@@ -133,6 +147,16 @@ async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
     a.host
         .decide_worker_output(&trace, binding.id, Decision::Accepted)
         .unwrap();
+    if design.is_some() {
+        std::fs::write(repo.join("unexpected.html"), "not approved").unwrap();
+        git(&repo, &["add", "unexpected.html"]);
+        git(&repo, &["commit", "-qm", "unapproved"]);
+        assert!(a
+            .host
+            .pin_resident_candidate(&a.goal, &trace, &repo)
+            .is_err());
+        git(&repo, &["revert", "--no-edit", "HEAD"]);
+    }
     a.host
         .pin_resident_candidate(&a.goal, &trace, &repo)
         .unwrap();
@@ -272,6 +296,56 @@ async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
             Outcome::Aborted
         };
         s.settle(&a.host, &p, clean(), outcome).unwrap();
+        if let Some(r) = &design {
+            assert!(s
+                .reconcile_candidate(&a.workspace, &a.host, &b, &repo, 2)
+                .is_err());
+            let capture = |width: u32| Capture {
+                width,
+                screenshot: format!(
+                    "artifact://sha256/{}",
+                    digest(format!("{value}-{width}").as_bytes())
+                ),
+                interaction: "Select result using keyboard".into(),
+                mismatch: (technical_pass || value != "42").then(|| "Unexpected focus view".into()),
+            };
+            let report = VisualReport {
+                batch: b.id(),
+                candidate: b.plan().candidate().sha.clone(),
+                review: r.clone(),
+                desktop: capture(1440),
+                mobile: capture(390),
+            };
+            let save = |v: &VisualReport| a.host.record_visual(&b, r.resident, v);
+            assert!(a.host.record_visual(&b, binding.id, &report).is_err());
+            assert!(save(&VisualReport {
+                mobile: capture(1000),
+                ..report.clone()
+            })
+            .is_err());
+            assert!(save(&VisualReport {
+                candidate: "0".repeat(40),
+                ..report.clone()
+            })
+            .is_err());
+            let mut forged = report.clone();
+            forged.review.selected = Some("steps".into());
+            assert!(save(&forged).is_err());
+            let mut missing = report.clone();
+            missing.mobile.interaction.clear();
+            assert!(save(&missing).is_err());
+            missing = report.clone();
+            missing.mobile.screenshot = report.desktop.screenshot.clone();
+            assert!(save(&missing).is_err());
+            save(&report).unwrap();
+            save(&report).unwrap();
+            assert!(save(&VisualReport {
+                mobile: capture(400),
+                ..report.clone()
+            })
+            .is_err());
+            assert_eq!(a.host.visual_report(b.id()).unwrap(), Some(report));
+        }
         let report = s
             .reconcile_candidate(&a.workspace, &a.host, &b, &repo, 2)
             .unwrap();

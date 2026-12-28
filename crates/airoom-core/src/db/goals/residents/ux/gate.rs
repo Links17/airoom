@@ -16,6 +16,15 @@ pub(in crate::db::goals::residents) fn migrate(db: &Connection) -> Result<()> {
         goal TEXT NOT NULL, revision INTEGER NOT NULL, unit TEXT NOT NULL,
         state TEXT NOT NULL,PRIMARY KEY(goal,revision,unit),
         FOREIGN KEY(goal,revision) REFERENCES goal_revisions(goal_id,revision)
+    );
+    CREATE TABLE IF NOT EXISTS goal_design_writers(
+        trace TEXT PRIMARY KEY NOT NULL, goal TEXT NOT NULL, revision INTEGER NOT NULL,
+        unit TEXT NOT NULL, version INTEGER NOT NULL,
+        FOREIGN KEY(goal,revision,unit) REFERENCES goal_design_reviews(goal,revision,unit)
+    );
+    CREATE TABLE IF NOT EXISTS goal_visual_reports(
+        batch TEXT PRIMARY KEY NOT NULL REFERENCES technical_batches(id),
+        trace TEXT NOT NULL REFERENCES goal_design_writers(trace), report TEXT NOT NULL
     );",
     )?;
     Ok(())
@@ -23,6 +32,7 @@ pub(in crate::db::goals::residents) fn migrate(db: &Connection) -> Result<()> {
 
 pub struct Policy<'a> {
     pub unit: &'a str,
+    pub paths: &'a [String],
     pub criterion: usize,
     pub rationale: &'a str,
     pub resident: Uuid,
@@ -33,6 +43,10 @@ pub struct Policy<'a> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
     pub unit: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub invalidation: Option<String>,
     pub version: u64,
     pub visible: bool,
     pub rationale: String,
@@ -46,7 +60,12 @@ pub struct Review {
     pub selected: Option<String>,
 }
 
-fn load(db: &Connection, goal: &str, revision: i64, unit: &str) -> Result<Option<Review>> {
+pub(super) fn load(
+    db: &Connection,
+    goal: &str,
+    revision: i64,
+    unit: &str,
+) -> Result<Option<Review>> {
     let json: Option<String> = db
         .query_row(
             "SELECT state FROM goal_design_reviews
@@ -65,7 +84,7 @@ fn save(db: &Connection, goal: &GoalSnapshot, r: &Review) -> Result<()> {
     )?;
     Ok(())
 }
-fn ux_binding(db: &Connection, id: Uuid) -> Result<i64> {
+pub(super) fn ux_binding(db: &Connection, id: Uuid) -> Result<i64> {
     let binding = store::latest(db, id)?;
     if binding.mission.role != Role::Ux
         || !binding.enabled
@@ -88,46 +107,46 @@ impl WorkspaceDb {
         let db = self.goals_mutex()?;
         load(&db, goal, revision, unit)
     }
-    pub(crate) fn design_ready(&self, goal: &str, revision: i64, unit: &str) -> Result<bool> {
-        let mut db = self.goals_mutex()?;
-        let tx = db.transaction()?;
-        let Some(r) = load(&tx, goal, revision, unit)? else {
-            return Ok(true);
-        };
-        if !r.visible {
-            return Ok(true);
-        }
-        let (Some(t), Some(choice)) = (r.ticket, r.selected) else {
-            return Ok(false);
-        };
-        if r.options.first() == Some(&choice) || !r.options.contains(&choice) {
-            return Ok(false);
-        }
-        let binding = store::latest(&tx, r.resident)?;
-        if binding.version != r.binding_version
-            || !binding.enabled
-            || binding
-                .expires_ms
-                .is_some_and(|end| chrono::Utc::now().timestamp_millis() >= end)
-        {
-            return Ok(false);
-        }
-        Ok(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM goal_decisions WHERE goal_id=?1 AND revision=?2
-            AND criterion=?3 AND question=?4 AND generation=?5 AND key_json=?6 AND answer_json=?7)",
-            params![
-                goal,
-                revision,
-                t.key.criterion,
-                t.key.question,
-                t.generation,
-                serde_json::to_string(&t.key)?,
-                serde_json::to_string(&Answer::Choice(choice))?
-            ],
-            |row| row.get(0),
-        )?)
+}
+pub(super) fn ready(tx: &Connection, goal: &str, revision: i64, r: &Review) -> Result<bool> {
+    if r.paths.is_empty() {
+        return Ok(false);
     }
+    if !r.visible {
+        return Ok(true);
+    }
+    let (Some(t), Some(choice)) = (r.ticket.as_ref(), r.selected.clone()) else {
+        return Ok(false);
+    };
+    if r.options.first() == Some(&choice) || !r.options.contains(&choice) {
+        return Ok(false);
+    }
+    let binding = store::latest(tx, r.resident)?;
+    if binding.version != r.binding_version
+        || !binding.enabled
+        || binding
+            .expires_ms
+            .is_some_and(|end| chrono::Utc::now().timestamp_millis() >= end)
+    {
+        return Ok(false);
+    }
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_decisions WHERE goal_id=?1 AND revision=?2
+            AND criterion=?3 AND question=?4 AND generation=?5 AND key_json=?6 AND answer_json=?7)",
+        params![
+            goal,
+            revision,
+            t.key.criterion,
+            t.key.question,
+            t.generation,
+            serde_json::to_string(&t.key)?,
+            serde_json::to_string(&Answer::Choice(choice))?
+        ],
+        |row| row.get(0),
+    )?)
+}
 
+impl WorkspaceDb {
     pub(crate) fn register_design(
         &self,
         goal: &GoalSnapshot,
@@ -136,6 +155,14 @@ impl WorkspaceDb {
         comparison: Option<&Comparison<'_>>,
     ) -> Result<Review> {
         if !plain(policy.unit)
+            || policy.paths.is_empty()
+            || policy.paths.iter().collect::<BTreeSet<_>>().len() != policy.paths.len()
+            || policy.paths.iter().any(|p| {
+                !plain(p)
+                    || p.contains('\\')
+                    || p.split('/').any(|v| matches!(v, "" | "." | ".."))
+                    || !goal.spec.allowed_scope.contains(p)
+            })
             || !plain(policy.rationale)
             || policy.authority.is_nil()
             || policy.authority == policy.resident
@@ -150,8 +177,29 @@ impl WorkspaceDb {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         current(&tx, goal)?;
         let prev = load(&tx, &goal.id, goal.revision, policy.unit)?;
+        if !policy.visible && prev.as_ref().is_some_and(|p| p.visible) {
+            return Err(invalid("re-plan visible work on a new revision"));
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT state FROM goal_design_reviews WHERE goal=?1 AND revision=?2 AND unit<>?3",
+            )?;
+            let rows = stmt.query_map(params![goal.id, goal.revision, policy.unit], |r| {
+                r.get::<_, String>(0)
+            })?;
+            for row in rows {
+                let other: Review = serde_json::from_str(&row?)?;
+                if other.visible != policy.visible
+                    && other.paths.iter().any(|p| policy.paths.contains(p))
+                {
+                    return Err(invalid("a path cannot be both internal and user-visible"));
+                }
+            }
+        }
         let mut r = Review {
             unit: policy.unit.into(),
+            paths: policy.paths.to_vec(),
+            invalidation: prev.as_ref().and_then(|r| r.invalidation.clone()),
             version: expected,
             visible: policy.visible,
             rationale: policy.rationale.into(),
@@ -174,6 +222,10 @@ impl WorkspaceDb {
             if r == comparable {
                 return Ok(old);
             }
+            r.invalidation = Some(format!(
+                "Design v{} superseded by a change to its scope, review policy or comparison.",
+                old.version
+            ));
         }
         r.version = expected
             .checked_add(1)
@@ -185,11 +237,51 @@ impl WorkspaceDb {
                 scope: r.unit.clone(),
                 risk: r.rationale.clone(),
                 authority: r.authority.to_string(),
-                constraints: format!("{} {digest}", r.version),
+                constraints: format!(
+                    "{} {digest} {:x}",
+                    r.version,
+                    Sha256::digest(serde_json::to_vec(&r.paths)?)
+                ),
                 kind: decisions::Kind::Ux,
             };
             r.ticket = Some(decisions::resolve(&tx, goal, key, None)?);
         }
+        save(&tx, goal, &r)?;
+        tx.commit()?;
+        Ok(r)
+    }
+
+    /// Revoke an in-flight design without releasing its resources or
+    /// pretending the worker stopped. Re-plan held work on a fresh revision.
+    pub fn withdraw_design(
+        &self,
+        goal: &GoalSnapshot,
+        expected: &Review,
+        actor: Uuid,
+        reason: &str,
+    ) -> Result<Review> {
+        let mut db = self.goals_mutex()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        current(&tx, goal)?;
+        let mut r = load(&tx, &goal.id, goal.revision, &expected.unit)?
+            .ok_or_else(|| invalid("missing design"))?;
+        if &r != expected
+            || actor != r.authority
+            || !plain(reason)
+            || !r.visible
+            || r.digest.is_none()
+        {
+            return Err(invalid("invalid design withdrawal"));
+        }
+        r.version = r
+            .version
+            .checked_add(1)
+            .ok_or_else(|| invalid("design version exhausted"))?;
+        r.ticket = None;
+        r.digest = None;
+        r.selected = None;
+        r.options.clear();
+        r.invalidation = Some(reason.into());
         save(&tx, goal, &r)?;
         tx.commit()?;
         Ok(r)

@@ -342,7 +342,16 @@ impl Scheduler<'_> {
             let Some(&(host, stamp)) = live.get(j.workspace.as_str()) else {
                 continue;
             };
-            if j.unit.role != Role::Verify && !host.design_ready(&j.goal, j.revision, &j.unit.id)? {
+            if j.unit.role != Role::Verify
+                && !host.design_ready(
+                    &j.goal,
+                    j.revision,
+                    &j.unit.id,
+                    &j.unit.outputs,
+                    &j.unit.refs,
+                    None,
+                )?
+            {
                 continue;
             }
             if !j
@@ -414,6 +423,24 @@ impl Scheduler<'_> {
         }
         if next == Phase::Running {
             checkout::require_ready(&tx, p, binding)?;
+            let j = &p.job;
+            if j.unit.refs.iter().any(|r| r.starts_with("repair/"))
+                && (binding.is_none() || trace.is_none() || j.unit.role != Role::Worker)
+            {
+                return Err(invalid("use a bound candidate repair lease"));
+            }
+            if j.unit.role != Role::Verify
+                && !host.design_ready(
+                    &j.goal,
+                    j.revision,
+                    &j.unit.id,
+                    &j.unit.outputs,
+                    &j.unit.refs,
+                    trace.as_ref().map(|t| t.current),
+                )?
+            {
+                return Err(invalid("implementation design is missing or withdrawn"));
+            }
         }
         if let Some(trace) = trace {
             if let Some(previous) = trace.previous {

@@ -95,7 +95,7 @@ pub(super) fn latest(db: &Connection, goal: &str, revision: i64) -> Result<Optio
     .transpose()
 }
 
-pub(super) fn require(db: &Connection, b: &Batch) -> Result<()> {
+pub(in crate::db::goals) fn require(db: &Connection, b: &Batch) -> Result<()> {
     let (goal, revision) = b.plan.goal();
     if current_version(db, goal)?.1 != revision || latest(db, goal, revision)?.as_ref() != Some(b) {
         return invalid("superseded verification plan");

@@ -105,7 +105,7 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
     )?;
     Ok(())
 }
-fn require_host(db: &Connection, stamp: Stamp) -> Result<()> {
+pub(super) fn require_host(db: &Connection, stamp: Stamp) -> Result<()> {
     if authority::status(db)? != authority::Status::Active(stamp) {
         return Err(invalid("wake requires the live execution host"));
     }

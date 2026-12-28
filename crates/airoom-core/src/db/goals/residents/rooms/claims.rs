@@ -3,6 +3,7 @@
 use super::*;
 use crate::db::goals::{
     attempts::{Completion, Observed, Pin},
+    authority::Stamp,
     commands,
     residents::BugJob,
     supervision::{self, Decision, Dispatch, Stage},
@@ -429,16 +430,119 @@ impl Access<'_> {
         let mut guard = self.workspace.goals_mutex()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.require(&tx, goal, true)?;
+        self.publish_in(tx, goal, source, None, now_ms)
+    }
+
+    // Only active, terminal attempts are eligible. Discovery takes no write
+    // lock. The exact dispatch and grants are checked again on publication.
+    pub(crate) fn notice_dispatches(
+        &self,
+        stamp: Stamp,
+        resident: Uuid,
+        now_ms: i64,
+    ) -> Result<Vec<Dispatch>> {
+        if !self.member
+            || !self.can_request
+            || self.actor.is_some_and(|id| id.trim().is_empty())
+            || !self.roster.contains(&resident)
+        {
+            return Err(denied());
+        }
+        let mut db = self.workspace.goals_mutex()?;
+        let tx = db.transaction()?;
+        super::super::wake::require_host(&tx, stamp)?;
+        let active = owner(&tx, resident, now_ms)?.ok_or_else(denied)?;
+        let mut stmt = tx.prepare(
+            "SELECT w.trace FROM resident_writers w
+             JOIN goals g ON g.id=w.goal_id AND g.revision=w.revision
+             JOIN goal_room_runs r ON r.trace=w.trace
+             JOIN goal_room_intake i ON i.source=r.source AND i.goal=w.goal_id AND i.revision=w.revision
+             JOIN goal_rooms l ON l.room_id=i.room AND l.goal_id=i.goal
+             JOIN rooms room ON room.id=i.room AND room.kind='group' AND room.is_paused=0
+             WHERE i.room=?1 AND w.binding_id=?2 AND w.binding_version=?3 AND i.detached=0
+             ORDER BY r.seq",
+        )?;
+        let rows = stmt.query_map(
+            params![self.room, resident.to_string(), active.binding_version],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut result = Vec::new();
+        for trace in rows {
+            let dispatch = supervision::dispatch_in(&tx, &trace?)?.ok_or_else(denied)?;
+            if dispatch.owner != resident {
+                return Err(denied());
+            }
+            if dispatch.terminal_ms.is_some()
+                && supervision::settings(&tx, &dispatch.goal, dispatch.revision)?.control
+                    == supervision::Control::Running
+            {
+                result.push(dispatch);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Recover a lost notification on an authorized host without a chat session.
+    /// The dispatch is a snapshot, never a permission or an owner receipt.
+    pub(crate) fn catch_up_transition(
+        &self,
+        stamp: Stamp,
+        observed: &Dispatch,
+        can_publish: bool,
+        now_ms: i64,
+    ) -> Result<Option<Uuid>> {
+        if !can_publish {
+            return Err(denied());
+        }
+        let mut guard = self.workspace.goals_mutex()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::super::wake::require_host(&tx, stamp)?;
+        self.require(&tx, &observed.goal, true)?;
+        if supervision::dispatch_in(&tx, &observed.trace)?.as_ref() != Some(observed) {
+            return Ok(None);
+        }
+        let source: Option<String> = tx
+            .query_row(
+                "SELECT source FROM goal_room_runs WHERE trace=?1",
+                [&observed.trace],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        self.publish_in(tx, &observed.goal, &source, Some(observed), now_ms)
+    }
+
+    fn publish_in(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        goal: &str,
+        source: &str,
+        observed: Option<&Dispatch>,
+        now_ms: i64,
+    ) -> Result<Option<Uuid>> {
         let view = self.read_progress(&tx, goal, source, now_ms)?;
-        if !view.current {
+        if !view.current || view.receipt.source != source {
             return Err(denied());
         }
         let Some(run) = view.runs.last() else {
             return Ok(None);
         };
-        if !run.active_writer {
+        if observed.is_some_and(|d| {
+            d.trace != run.trace || d.id != run.event || d.revision != view.receipt.revision
+        }) {
+            return Ok(None);
+        }
+        let (digest, _) = stored(&tx, source)?.ok_or_else(denied)?;
+        if !run.active_writer
+            || !self.roster.contains(&run.owner)
+            || owner(&tx, run.owner, now_ms)? != view.receipt.owner
+            || self.original_message(&tx, source)?.1 != digest
+        {
             return Err(denied());
         }
+        supervision::running(&tx, goal, view.receipt.revision)?;
         let summary = match run.phase {
             Phase::Claimed | Phase::Running => return Ok(None),
             Phase::ResultRecorded if run.result_success == Some(false) => {
@@ -451,15 +555,31 @@ impl Access<'_> {
             Phase::Verified => "Independent checks passed. Final acceptance pending.",
             Phase::Accepted => "Independent checks passed and the result was accepted.",
         };
-        let msg = Uuid::new_v4();
+        // Only a consecutive repeat is quiet. A new question can move
+        // Accepted back to Verified. Keep every earlier notice and link
+        // the next key to its predecessor. Legacy two-field keys have
+        // no predecessor and compare identically after json_remove.
+        let previous: Option<(String, String)> = tx
+            .query_row(
+                "SELECT json_remove(phase,'$[2]'),message FROM goal_room_notices
+             WHERE trace=?1 ORDER BY rowid DESC LIMIT 1",
+                [&run.trace],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
         let key = serde_json::to_string(&(run.phase, run.acceptance))?;
+        let key = match previous {
+            Some((prior, _)) if prior == key => return Ok(None),
+            Some((_, message)) => serde_json::to_string(&(run.phase, run.acceptance, message))?,
+            None => key,
+        };
+        let msg = Uuid::new_v4();
         if tx.execute(
-            "INSERT INTO goal_room_notices(trace,phase,message) VALUES(?1,?2,?3)
-            ON CONFLICT(trace,phase) DO NOTHING",
+            "INSERT INTO goal_room_notices(trace,phase,message) VALUES(?1,?2,?3)",
             params![run.trace, key, msg.to_string()],
-        )? == 0
+        )? != 1
         {
-            return Ok(None);
+            return Err(invalid("room notice was not recorded"));
         }
         reply(&tx, self.room, source, &msg.to_string(), summary)?;
         tx.commit()?;

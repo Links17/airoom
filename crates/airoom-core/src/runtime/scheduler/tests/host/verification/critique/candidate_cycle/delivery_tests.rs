@@ -2,7 +2,7 @@ use super::{AppRuntime, BTreeSet, Batch, OpenFlags, Project, Uuid};
 use crate::{db::goals::delivery::*, error::Result as HostResult};
 use std::{collections::BTreeMap, path::Path};
 
-struct Fake {
+struct Fake<'a> {
     remote: Remote,
     writes: Vec<Action>,
     receipts: BTreeMap<Uuid, Receipt>,
@@ -10,9 +10,9 @@ struct Fake {
     offline: bool,
     criterion: usize,
     corrupt: bool,
-    edit: Option<rusqlite::Connection>,
+    on_observe: Option<Box<dyn FnOnce() + 'a>>,
 }
-impl Fake {
+impl Fake<'_> {
     fn new(lose: bool) -> Self {
         Self {
             remote: Remote::NoBranch,
@@ -22,7 +22,7 @@ impl Fake {
             offline: false,
             criterion: 1,
             corrupt: false,
-            edit: None,
+            on_observe: None,
         }
     }
     fn review(&mut self, decision: Review, route: &Route) {
@@ -43,16 +43,10 @@ impl Fake {
         }
     }
 }
-impl GitHub for Fake {
+impl GitHub for Fake<'_> {
     fn observe(&mut self, r: &Route) -> HostResult<Observation> {
-        if let Some(db) = self.edit.take() {
-            assert_eq!(
-                db.execute(
-                    "UPDATE messages SET sender_id='other' WHERE id='source' AND sender_id IS NULL",
-                    []
-                )?,
-                1
-            );
+        if let Some(change) = self.on_observe.take() {
+            change();
         }
         Ok(Observation {
             route: r.clone(),
@@ -173,12 +167,20 @@ pub(super) fn exercise(
             rt.goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .unwrap()
         };
-        fake.edit = Some(client());
+        let editor = client();
+        fake.on_observe = Some(Box::new(move || {
+            assert_eq!(
+                editor.execute(
+                    "UPDATE messages SET sender_id='other' WHERE id='source' AND sender_id IS NULL",
+                    [],
+                ).unwrap(), 1
+            );
+        }));
         assert_eq!(
             run(&mut fake),
             Progress::Waiting(Preview::Blocked("room acceptance pending"))
         );
-        assert!(fake.edit.is_none());
+        assert!(fake.on_observe.is_none());
         assert!(fake.writes.is_empty());
         let db = client();
         assert_eq!(
@@ -222,6 +224,21 @@ pub(super) fn exercise(
                 assert_eq!(db.execute("UPDATE messages SET sender_id='other' WHERE id='source' AND sender_id IS NULL", []).unwrap(), 1);
                 let blocked = Progress::Waiting(Preview::Blocked("room acceptance pending"));
                 assert_eq!(run(&mut fake), blocked);
+                db.execute_batch("CREATE TRIGGER skip_receipt BEFORE UPDATE ON goal_delivery_operations BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+                assert!(
+                    a.host
+                        .reconcile_delivery(&a.goal.id, id, &mut fake)
+                        .is_err(),
+                    "confirmed a receipt that was not stored"
+                );
+                let history = a
+                    .host
+                    .delivery_history(&a.goal.id, a.goal.revision)
+                    .unwrap();
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].operation.id, id);
+                assert!(history[0].receipt.is_none());
+                db.execute_batch("DROP TRIGGER skip_receipt").unwrap();
                 let recovered = a
                     .host
                     .reconcile_delivery(&a.goal.id, id, &mut fake)
@@ -244,6 +261,22 @@ pub(super) fn exercise(
     }
     fake.review(Review::ChangesRequested, &p.route);
     let prior = a.host.repair_state(&a.goal.id, a.goal.revision, 1).unwrap();
+    if !merge {
+        let db = rt
+            .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap();
+        db.execute_batch("CREATE TRIGGER skip_feedback BEFORE INSERT ON goal_review_feedback BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        assert!(
+            a.host.advance_delivery(b, repo, &p, &mut fake).is_err(),
+            "reported feedback that was not stored"
+        );
+        assert!(a
+            .host
+            .delivery_feedback(&a.goal.id, a.goal.revision)
+            .unwrap()
+            .is_empty());
+        db.execute_batch("DROP TRIGGER skip_feedback").unwrap();
+    }
     let Progress::Repair(f) = run(&mut fake) else {
         panic!("missing feedback")
     };
@@ -331,6 +364,7 @@ pub(super) fn backport(
     repo: &Path,
     allow: &backports::Allowlist,
     r: &backports::Record,
+    db: &rusqlite::Connection,
 ) {
     use backports::Stage;
     let mut fake = Fake::new(true);
@@ -366,6 +400,103 @@ pub(super) fn backport(
     wrong.route.target = "release/c".into();
     assert!(run(&wrong, &mut fake).is_err());
     assert!(fake.writes.is_empty());
+    use crate::db::goals::decisions::{Answer, DecisionKey, Kind};
+    let key = DecisionKey {
+        criterion: 0,
+        question: "Which release note should accompany this change?".into(),
+        scope: r.request.target.clone(),
+        risk: "low".into(),
+        authority: "release owner".into(),
+        constraints: "short".into(),
+        kind: Kind::Business,
+    };
+    let ticket = a.host.request_decision(&a.goal, key.clone()).unwrap();
+    let preview = || {
+        a.host
+            .preview_delivery(
+                b,
+                repo,
+                &p,
+                &Observation {
+                    route: p.route.clone(),
+                    permissions: all(),
+                    remote: Remote::NoBranch,
+                },
+            )
+            .unwrap()
+    };
+    let attempt = run(&p, &mut fake);
+    assert!(
+        fake.writes.is_empty(),
+        "published with a question outstanding"
+    );
+    assert!(attempt.is_err());
+    assert!(matches!(
+        a.host.backport(r.request.id).unwrap().stage,
+        Stage::Candidate { .. }
+    ));
+    assert_eq!(preview(), Preview::Blocked("goal decision pending"));
+    let updated = DecisionKey {
+        constraints: "long".into(),
+        ..key.clone()
+    };
+    let fresh = a.host.request_decision(&a.goal, updated.clone()).unwrap();
+    assert!(fresh.generation > ticket.generation);
+    assert!(a
+        .host
+        .answer_decision(&a.goal, &updated, &ticket, Answer::Choice("short".into()))
+        .is_err());
+    assert_eq!(preview(), Preview::Blocked("goal decision pending"));
+    let (key, ticket) = (updated, fresh);
+    let answer = Answer::Choice("include summary".into());
+    a.host
+        .answer_decision(&a.goal, &key, &ticket, answer)
+        .unwrap();
+    assert_eq!(preview(), Preview::Proposed(Action::Publish));
+    // An unrelated goal in this workspace must not stop this target.
+    let other = a.host.create_goal(a.goal.spec.clone()).unwrap();
+    a.host.request_decision(&other, key.clone()).unwrap();
+    assert_eq!(preview(), Preview::Proposed(Action::Publish));
+
+    db.execute_batch("CREATE TRIGGER skip_verification BEFORE UPDATE ON goal_backports BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let ignored = run(&p, &mut fake);
+    assert!(
+        fake.writes.is_empty(),
+        "published without a recorded verification"
+    );
+    assert!(ignored.is_err());
+    assert_eq!(a.host.backport(r.request.id).unwrap(), *r);
+    db.execute_batch("DROP TRIGGER skip_verification").unwrap();
+
+    // The adapter returns valid facts, but a new question arrived during lookup.
+    let follow_up = DecisionKey {
+        question: "Which audience?".into(),
+        ..key.clone()
+    };
+    let pending = follow_up.clone();
+    fake.on_observe = Some(Box::new(move || {
+        a.host.request_decision(&a.goal, pending).unwrap();
+    }));
+    let observed = run(&p, &mut fake).unwrap();
+    assert!(matches!(observed.stage, Stage::Verified { .. }));
+    assert!(fake.on_observe.is_none());
+    assert!(fake.writes.is_empty());
+    assert!(a
+        .host
+        .delivery_history(&a.goal.id, a.goal.revision)
+        .unwrap()
+        .is_empty());
+    assert_eq!(preview(), Preview::Blocked("goal decision pending"));
+    let next = a.host.request_decision(&a.goal, follow_up.clone()).unwrap();
+    a.host
+        .answer_decision(
+            &a.goal,
+            &follow_up,
+            &next,
+            Answer::Choice("operators".into()),
+        )
+        .unwrap();
+    assert_eq!(preview(), Preview::Proposed(Action::Publish));
     for count in 1..=3 {
         assert!(matches!(
             run(&p, &mut fake).unwrap().stage,
@@ -376,6 +507,46 @@ pub(super) fn backport(
         run(&p, &mut fake).unwrap();
         assert_eq!(fake.writes.len(), count);
         fake.offline = false;
+        if count == 1 {
+            // An already claimed write can be reconciled while a new
+            // question prevents opening the pull request.
+            let history = a
+                .host
+                .delivery_history(&a.goal.id, a.goal.revision)
+                .unwrap();
+            assert_eq!(history.len(), 1);
+            let op = &history[0].operation;
+            assert_eq!(op.action, Action::Publish);
+            assert!(history[0].receipt.is_none());
+            let question = DecisionKey {
+                question: "Which migration note?".into(),
+                ..key.clone()
+            };
+            let pending = a.host.request_decision(&a.goal, question.clone()).unwrap();
+            assert!(run(&p, &mut fake).is_err());
+            let recovered = a
+                .host
+                .reconcile_delivery(&a.goal.id, op.id, &mut fake)
+                .unwrap();
+            assert_eq!(&recovered.operation, op);
+            assert_eq!(recovered.result(), Some(&ResultKind::Published));
+            assert!(run(&p, &mut fake).is_err());
+            assert_eq!(fake.writes, vec![Action::Publish]);
+            assert_eq!(
+                a.host
+                    .delivery_history(&a.goal.id, a.goal.revision)
+                    .unwrap(),
+                vec![recovered]
+            );
+            a.host
+                .answer_decision(
+                    &a.goal,
+                    &question,
+                    &pending,
+                    Answer::Choice("include upgrade steps".into()),
+                )
+                .unwrap();
+        }
     }
     run(&p, &mut fake).unwrap();
     fake.review(

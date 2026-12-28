@@ -141,6 +141,23 @@ fn range(method: MergeMethod) {
     let db = rt
         .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .unwrap();
+    if method == MergeMethod::Squash {
+        db.execute_batch("CREATE TRIGGER skip_request BEFORE INSERT ON goal_backports BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        let result =
+            a.host
+                .request_backport(&a.goal.id, a.goal.revision, &allow, "release/b", &mut inbox);
+        assert!(
+            inbox.writes.is_empty(),
+            "sent an unrecorded backport request"
+        );
+        assert!(result.is_err());
+        assert!(a
+            .host
+            .backports(&a.goal.id, a.goal.revision)
+            .unwrap()
+            .is_empty());
+        db.execute_batch("DROP TRIGGER skip_request").unwrap();
+    }
     let provider = GitProvider::new(&db, &repo, &pool);
     let mut active = Vec::new();
     for (target, baseline, id) in [

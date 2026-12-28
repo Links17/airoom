@@ -399,7 +399,7 @@ async fn run_cycle(values: &[&str], technical_pass: bool, in_room: bool, boundar
         if let Some((allow, r)) = &release {
             assert!(report.ready_for_review());
             review.unwrap();
-            delivery_tests::backport(&a, &b, &repo, allow, r);
+            delivery_tests::backport(&a, &b, &repo, allow, r, &db);
             return;
         }
         if technical_pass {

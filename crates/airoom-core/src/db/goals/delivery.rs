@@ -284,6 +284,11 @@ impl WorkspaceDb {
         )? {
             return Ok(Err(Preview::Blocked("room acceptance pending")));
         }
+        // The delivery pin includes only answered tickets. Recheck unanswered
+        // questions here, including after a provider lookup, before any claim.
+        if !super::commands::pending_in(&tx, id, revision)?.is_empty() {
+            return Ok(Err(Preview::Blocked("goal decision pending")));
+        }
         let result = f(&tx, &goal, &report)?;
         tx.commit()?;
         Ok(Ok(result))

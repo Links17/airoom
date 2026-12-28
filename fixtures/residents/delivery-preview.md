@@ -8,6 +8,12 @@ Use the current clean Git checkout and verification batch. A different local rev
 
 An existing reviewable pull request with no review request proposes formal review. A platform outage, wrong reviewer, stale review head, protected-branch rejection, missing required checks or a different integration SHA cannot propose a merge. An authorized queue entry is pending. A change request indicates a repair is needed and grants no additional rounds.
 
+## Decisions during delivery
+
+An unanswered question on the candidate’s own goal revision blocks a new delivery operation. This also applies to a release child with no project room. A question on a different goal leaves that child eligible. Changing the decision scope requires a fresh answer. Answering a question never grants repository permissions.
+
+A candidate can remain locally verified while the host waits for a new decision. The host checks again after observing the provider, in the transaction that records the next action. If a question arrives after a write was claimed, use `reconcile_delivery` with its operation ID to recover the original receipt. Do not repeat the write. The next action must pass the current checks independently.
+
 ## Host adapter
 
 `WorkspaceDb::advance_delivery` takes a trusted `GitHub` implementation. The shipped tests supply a local fake. No network client, Git credential, webhook listener or background delivery service is installed. The host must supply the active policy independently of the observation. Bind the provider to the exact repository and restrict publication to the verified commit. Do not reconstruct a patch from a model response or stage files from a working directory.

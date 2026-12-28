@@ -75,6 +75,7 @@ async fn ux_mismatch_with_passing_technical_and_model_checks_requires_reproducti
 }
 
 mod delivery_tests;
+mod visual_tests;
 #[tokio::test]
 async fn delivery_lost_replies_reconcile_before_any_later_action() {
     run_cycle(&["41", "42"], false, true, "github-merge").await;
@@ -354,7 +355,10 @@ async fn run_cycle(values: &[&str], technical_pass: bool, in_room: bool, boundar
             missing = report.clone();
             missing.mobile.screenshot = report.desktop.screenshot.clone();
             assert!(save(&missing).is_err());
-            save(&report).unwrap();
+            visual_tests::check_recording(&db, &a, &b, &report, previous.as_ref(), value, || {
+                s.reconcile_candidate(&a.workspace, &a.host, &b, &repo, 2)
+                    .is_err()
+            });
             save(&report).unwrap();
             assert!(save(&VisualReport {
                 mobile: capture(400),

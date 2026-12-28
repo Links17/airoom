@@ -77,11 +77,14 @@ pub(super) fn load(
     json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
 }
 fn save(db: &Connection, goal: &GoalSnapshot, r: &Review) -> Result<()> {
-    db.execute(
+    let changed = db.execute(
         "INSERT INTO goal_design_reviews(goal,revision,unit,state) VALUES(?1,?2,?3,?4)
        ON CONFLICT(goal,revision,unit) DO UPDATE SET state=excluded.state",
         params![goal.id, goal.revision, r.unit, serde_json::to_string(r)?],
     )?;
+    if changed != 1 {
+        return Err(invalid("design review was not recorded"));
+    }
     Ok(())
 }
 pub(super) fn ux_binding(db: &Connection, id: Uuid) -> Result<i64> {

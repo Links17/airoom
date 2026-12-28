@@ -1,5 +1,6 @@
 //! Pinned technical checks. A technical pass does not confer model-review
 //! approval, repository approval or authority to publish.
+pub mod critique;
 mod ledger;
 #[cfg(test)]
 mod tests;

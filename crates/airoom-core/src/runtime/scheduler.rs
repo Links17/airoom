@@ -3,6 +3,8 @@
 //! survive dropped handles. Neither an elapsed timeout nor a failed probe is
 //! evidence that a process or mount has disappeared.
 pub mod checkout;
+mod critique;
+pub use critique::CritiqueTask;
 mod expansion;
 mod graph;
 mod launch;
@@ -448,6 +450,7 @@ impl Scheduler<'_> {
         launch::check_exit(p.id)?;
         checkout::require_released(&tx, p)?;
         verifier::validate_result(host, p, &outcome)?;
+        critique::validate_result(host, p, &outcome)?;
         if let Some(trace) = ledger::trace(&tx, p.id)? {
             let attempt = host
                 .goal_attempts(&p.job.goal, p.job.revision)?

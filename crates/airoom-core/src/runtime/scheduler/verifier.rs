@@ -7,7 +7,12 @@ use crate::db::goals::{
 use std::path::Path;
 
 impl Scheduler<'_> {
-    fn finished_checks(&self, workspace: &str, plan: &Plan) -> Result<BTreeMap<Uuid, String>> {
+    fn settled_checks(
+        &self,
+        workspace: &str,
+        plan: &Plan,
+    ) -> Result<(BTreeMap<Uuid, String>, BTreeSet<Uuid>)> {
+        let mut aborted = BTreeSet::new();
         let mut finished = BTreeMap::new();
         for entry in self.entries()? {
             let job = entry.job;
@@ -15,12 +20,18 @@ impl Scheduler<'_> {
                 && (job.goal.as_str(), job.revision) == plan.goal()
                 && job.unit.role == Role::Verify
             {
-                if let State::Finished { ticket, digest, .. } = entry.state {
-                    finished.insert(ticket, digest);
+                match entry.state {
+                    State::Finished { ticket, digest, .. } => {
+                        finished.insert(ticket, digest);
+                    }
+                    State::Aborted { ticket } => {
+                        aborted.insert(ticket);
+                    }
+                    _ => {}
                 }
             }
         }
-        Ok(finished)
+        Ok((finished, aborted))
     }
     /// Only settled successes can survive a change to a different check.
     /// An unfinished or aborted check must run again in the new generation.
@@ -38,8 +49,8 @@ impl Scheduler<'_> {
         // Serialize generation changes with settlement. A result cannot
         // finish against a superseded batch between the two database reads.
         let guard = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let settled = self.finished_checks(workspace, &plan)?;
-        let batch = host.install_verification(goal, plan, expected, &settled)?;
+        let (settled, aborted) = self.settled_checks(workspace, &plan)?;
+        let batch = host.install_verification(goal, plan, expected, &settled, &aborted)?;
         guard.commit()?;
         Ok(batch)
     }
@@ -56,7 +67,7 @@ impl Scheduler<'_> {
         let plan = batch.plan();
         let (goal, rev) = plan.goal();
         verify_tree(checkout, plan.candidate())?;
-        let settled = self.finished_checks(workspace, plan)?;
+        let (settled, _) = self.settled_checks(workspace, plan)?;
         let status = host.verification_status(batch)?;
         if !host.scheduler_ready(goal, rev)?
             || !status.technically_passed()

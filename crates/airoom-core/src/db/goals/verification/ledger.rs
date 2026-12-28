@@ -20,7 +20,7 @@ pub(in crate::db::goals) fn migrate(db: &Connection) -> Result<()> {
         batch TEXT NOT NULL REFERENCES technical_batches(id),criterion INTEGER NOT NULL,
         record TEXT NOT NULL,PRIMARY KEY(batch,criterion));",
     )?;
-    Ok(())
+    critique::migrate(db)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,7 +94,7 @@ fn latest(db: &Connection, goal: &str, revision: i64) -> Result<Option<Batch>> {
     .transpose()
 }
 
-fn require(db: &Connection, b: &Batch) -> Result<()> {
+pub(super) fn require(db: &Connection, b: &Batch) -> Result<()> {
     let (goal, revision) = b.plan.goal();
     if current_version(db, goal)?.1 != revision || latest(db, goal, revision)?.as_ref() != Some(b) {
         return invalid("superseded verification plan");
@@ -138,6 +138,7 @@ impl WorkspaceDb {
         plan: Plan,
         expected: Option<Uuid>,
         settled: &std::collections::BTreeMap<Uuid, String>,
+        aborted: &BTreeSet<Uuid>,
     ) -> Result<Batch> {
         if plan.goal() != (&goal.id[..], goal.revision)
             || !self.scheduler_ready(&goal.id, goal.revision)?
@@ -168,6 +169,7 @@ impl WorkspaceDb {
             ],
         )?;
         if let Some(old) = previous {
+            critique::supersede(&tx, &old, aborted)?;
             let stale = old.plan.stale(&batch.plan);
             for r in records(&tx, &old)? {
                 if settled.get(&r.ticket) == Some(&r.evidence.digest)

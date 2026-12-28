@@ -20,3 +20,15 @@ cargo test --locked --offline -p airoom-core --lib verification
 ```
 
 The fixtures create temporary repositories and use local callbacks. They cover concurrent private build files, a behavioral counterexample, a changed definition, unavailable runtime or device evidence, clean checkout checks, report replay, cleanup, ledger reopening and synthetic Git export.
+
+## Strict first-pass critique
+
+Use this path only when the policy requires an independent model family. The technical status remains available separately.
+
+1. Pin the accepted resident writer's candidate through the existing resident handoff. Call `WorkspaceDb::initial_assessment` with that trace, the current batch, the owner's recommendation, risks in criterion order, predicted failures and an evidence digest. The host records the initial assessment once.
+2. From trusted policy configuration, supply a unique canonical family and backend for each exact provider, model and profile. Use the same project and policy version for implementation and critique. Never infer identities from a display name or a model's answer.
+3. Reserve a text-only `Role::Verify` job with only `batch.critique_ref()` in its refs. Give `Scheduler::critique` the clean checkout and the host-approved SHA-256 of the UTF-8 Git diff from baseline to candidate. Use `git diff --no-ext-diff --no-textconv --no-color BASE HEAD --` with trailing CR and LF removed. The host must approve the criteria and diff for this route. The prompt includes the batch, candidate, criteria, diff and response instructions. It excludes the owner's assessment, the writer transcript and other review results.
+4. Read `candidate_critique` for the initial assessment, reviewer request and verdict. Unknown or shared identities block before a probe. A route mismatch or malformed response blocks the recommendation. The database stores structured findings referring to diff lines and a digest of the answer. Each finding indexes a required criterion and maps to the responsible unit in the plan.
+5. Only an all-pass recommendation can settle this review job as complete, using its exact response digest. Abort blocked or rejected work after supervision. An interrupted request holds the generation until the supervisor reconciles and aborts the ticket. Another batch cannot clear a rejection for the same writer. Reproduce the failure independently and use the original repair budget and a newly pinned candidate for a correction.
+
+The API does not trigger a repair, approve a repository change, or publish anything. A recommendation does not satisfy a missing technical check. The test adapter uses synthetic identities and local observations only.

@@ -16,4 +16,12 @@ The anchor is a UTC instant. A scheduled scan coalesces missed 15-minute interva
 
 Inspect the persisted dispatch with `watch_dispatch` and project `wake_status` on evidence, terminal notification, restart or deadline. Missing acknowledgements and stalled work are distinct. Evidence moves the work deadline. A trusted external wait can defer a progress alarm until a specific time. A known stop, missing acknowledgement or terminal result takes precedence. The recommendation is advisory. Recover persisted results before considering replacement. Only a proven stop can authorize the existing bounded recovery path. A leased run requires reconciliation. Split independent remaining work only after settlement. No timer releases capacity, decides acceptance or grants a retry.
 
-Run `cargo test --locked -p airoom-core --lib wake` for synthetic coverage.
+## Supervise a resident without an open room
+
+1. The execution host keeps a `tokio::sync::watch` channel for state changes. Subscribe before the first scan. Signal the channel after admissions, progress, external wait changes, results, control changes and interventions. The host owns this wiring.
+2. Call `Scheduler::supervision_plan` with the workspace, live host, resident ID, current UTC milliseconds and a local inspection callback. The callback receives a due watch and returns its observed process state and an optional absolute end to a trusted external wait. Keep it local and bounded. A terminal result uses persisted evidence and does not need a provider probe.
+3. Handle each entry in `due` independently. A concurrent update invalidates the previous observation. Reconcile an unknown process before attempting to stop or replace it. An inspection failure is reported against the dispatch ID in `failures`. Failed or inconclusive probes rearm after one acknowledgement interval, without spending a replacement or repair round.
+4. An authorized host can pass the exact watch and observation to `intervene` with fresh evidence. Replan after a change. Only a committed intervention can trigger local cancellation or claim a reminder. A stop request does not establish that the process exited.
+5. Await `plan.wait_for_change` between turns. A timer or coalesced change returns true for a fresh scan. Cancellation or closing the host channel ends the loop. No room, network call, model invocation or background service is created by planning.
+
+Run `cargo test --offline --locked -p airoom-core --lib -- wake_tests:: intervention:: supervision::tests::` for local supervision coverage.

@@ -7,6 +7,8 @@ pub mod checkout;
 mod critique;
 pub use critique::CritiqueTask;
 mod expansion;
+mod fanout;
+pub use fanout::Fanout;
 mod graph;
 mod intake;
 mod launch;
@@ -237,7 +239,7 @@ impl Scheduler<'_> {
     ) -> Result<()> {
         check_host(self.runtime, workspace, host)?;
         if units.is_empty()
-            || units.len() > 4096
+            || units.len() > graph::MAX_UNITS
             || host.goal_snapshot(&goal.id, None)? != *goal
             || !host.scheduler_ready(&goal.id, goal.revision)?
         {
@@ -306,9 +308,8 @@ impl Scheduler<'_> {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let entries = ledger::entries(&tx)?;
-        let mut held = Vec::new();
+        let (budget, held) = resources::available(&self.budget, &entries)?;
         let mut done = BTreeSet::new();
-        let mut budget = self.budget.clone();
         // Splits and retries append children in the same workspace. Reverse sequence
         // resolves nested joins without recursion or inventing evidence.
         for e in entries.iter().rev() {
@@ -326,15 +327,8 @@ impl Scheduler<'_> {
                 {
                     done.insert((&j.workspace, &j.goal, j.revision, &j.unit.id));
                 }
-                State::Held { .. } => held.push(j.clone()),
-                State::Finished { retained, .. } => {
+                State::Finished { .. } => {
                     done.insert((&j.workspace, &j.goal, j.revision, &j.unit.id));
-                    if retained {
-                        budget.storage = budget
-                            .storage
-                            .checked_sub(j.unit.bytes)
-                            .ok_or_else(|| invalid("retained storage exceeds budget"))?;
-                    }
                 }
                 _ => {}
             }

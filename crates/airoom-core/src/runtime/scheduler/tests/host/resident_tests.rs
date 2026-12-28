@@ -1215,6 +1215,23 @@ async fn split_recovery_preserves_the_supervised_writer_and_its_retry() {
     );
     assert_eq!(resumed.entries().unwrap(), before);
     assert!(resumed.reserve(&[a.route()]).unwrap().is_none());
+    let costs = parent
+        .job
+        .unit
+        .outputs
+        .iter()
+        .map(|p| (p.clone(), 5))
+        .collect();
+    assert!(resumed
+        .split_adaptive(
+            &a.host,
+            &parent,
+            &["left".into(), "right".into()],
+            &costs,
+            0
+        )
+        .is_err());
+    assert_eq!(resumed.entries().unwrap(), before);
     let pending = a.host.watch_dispatch(&trace).unwrap();
     assert!(pending.dispatch.delivered_ms.is_none());
     assert!(pending.dispatch.decision.is_none());

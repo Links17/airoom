@@ -265,6 +265,12 @@ impl WorkspaceDb {
     pub fn current_worker_watches(&self) -> Result<Vec<Watch>> {
         let mut conn = self.goals_mutex()?;
         let tx = conn.transaction()?;
+        let watches = Self::current_worker_watches_in(&tx)?;
+        tx.commit()?;
+        Ok(watches)
+    }
+
+    pub(in crate::db::goals) fn current_worker_watches_in(tx: &Connection) -> Result<Vec<Watch>> {
         let mut watches = Vec::new();
         {
             let mut stmt = tx.prepare(
@@ -275,7 +281,7 @@ impl WorkspaceDb {
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for row in rows {
-                let watch = load(&tx, &row?)?;
+                let watch = load(tx, &row?)?;
                 if watch.dispatch.decision.is_none()
                     || (watch.stop_requested && watch.dispatch.decision == Some(Decision::Rejected))
                 {
@@ -283,7 +289,6 @@ impl WorkspaceDb {
                 }
             }
         }
-        tx.commit()?;
         Ok(watches)
     }
 

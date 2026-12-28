@@ -919,3 +919,86 @@ async fn closed_worker_rejects_even_previously_valid_progress() {
 }
 
 mod intervention;
+
+#[tokio::test]
+async fn host_restart_discovers_unfinished_work_without_a_room_or_provider_call() {
+    use crate::config::ConfigStore;
+    use crate::db::goals::{
+        recovery::{Claim, Kind, Recovery},
+        supervision::Observation as WorkerState,
+    };
+    use crate::runtime::{goal_startup::WorkspaceStartup, AppRuntime};
+    let (dir, _fixture, example) = fixture();
+    let store = ConfigStore::with_global_dir(dir.path().join("app")).unwrap();
+    let project = dir.path().join("workspace");
+    std::fs::create_dir(&project).unwrap();
+    let ws = store.register_or_open_workspace(&project).unwrap();
+    let path = ConfigStore::workspace_db_path(&ws.path);
+    let open =
+        || WorkspaceDb::open(&path, &GlobalConfig::default().agent_templates, 4, "en").unwrap();
+    let db = open();
+    let goal = db.create_goal(example.spec).unwrap();
+    assert!(goal.rooms.is_empty());
+    let binding = owner(&db);
+    let worker = SlowWriter(tokio::sync::Notify::new());
+    let cancel = CancellationToken::new();
+    let route = policy(1);
+    let mut work = Box::pin(db.dispatch_bug(&goal, job(&binding), &route, &worker, &cancel));
+    assert!(futures::poll!(&mut work).is_pending());
+    let pending = db.pending_dispatches().unwrap().pop().unwrap();
+    let trace = &pending.trace;
+    db.record_worker_evidence(trace, &"3".repeat(64)).unwrap();
+    let Claim::Execute(operation) = db
+        .claim_goal_operation(
+            trace,
+            Kind::External,
+            &super::recovery::fake_lease(&goal),
+            &"a".repeat(64),
+        )
+        .unwrap()
+    else {
+        panic!("expected new intent")
+    };
+    drop(work);
+    let expected = db.recovery_inventory().unwrap();
+    assert_eq!(expected.watches.len(), 1);
+    assert_eq!(expected.notices.len(), 1);
+    assert!(expected
+        .attempts
+        .contains(&Recovery::Reconcile(operation.clone())));
+    // First pass with a live WAL connection, second after a full reopen.
+    for pass in 0..2 {
+        let runtime = AppRuntime::with_config_store(store.clone()).unwrap();
+        let WorkspaceStartup::Ready(snapshot) = &runtime.goal_startup().workspaces[&ws.id] else {
+            panic!("recovery unavailable")
+        };
+        assert_eq!(snapshot, &expected);
+        assert_eq!(
+            snapshot.watches[0].local_observation().unwrap(),
+            WorkerState::Unknown
+        );
+        assert_eq!(snapshot.pending[0].evidence, Some("3".repeat(64)));
+        assert!(snapshot.pending[0].terminal_ms.is_none());
+        if pass == 0 {
+            assert_eq!(db.recovery_inventory().unwrap(), expected);
+        }
+    }
+    drop(db);
+    let runtime = AppRuntime::with_config_store(store).unwrap();
+    let WorkspaceStartup::Ready(start) = &runtime.goal_startup().workspaces[&ws.id] else {
+        panic!()
+    };
+    assert_eq!(start, &expected);
+    let db = open();
+    let other = Local::new(false);
+    assert!(db
+        .dispatch_bug(&goal, job(&binding), &route, &other, &cancel)
+        .await
+        .is_err());
+    assert_eq!(other.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(db.goal_attempts(&goal.id, 1).unwrap().len(), 1);
+    db.finish_goal_operation(&operation.id, &"b".repeat(64))
+        .unwrap();
+    assert_eq!(db.recovery_inventory().unwrap().notices.len(), 2);
+    assert_eq!(start.notices.len(), 1);
+}

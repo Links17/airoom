@@ -144,6 +144,12 @@ pub(in crate::db::goals) fn ready(conn: &Connection, trace: &str) -> Result<()> 
 impl WorkspaceDb {
     pub fn pending_workspace_checkpoints(&self) -> Result<Vec<PendingCheckpoint>> {
         let conn = self.goals_mutex()?;
+        Self::pending_workspace_checkpoints_in(&conn)
+    }
+
+    pub(in crate::db::goals) fn pending_workspace_checkpoints_in(
+        conn: &Connection,
+    ) -> Result<Vec<PendingCheckpoint>> {
         let mut stmt = conn.prepare(
             "SELECT c.operation,o.trace,c.source_json,c.checking_source,c.checking_target,
              c.restore_output,c.restore_owner FROM goal_checkpoints c

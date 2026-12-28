@@ -25,6 +25,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
+pub mod goal_startup;
+
 pub struct WorkspaceRuntime {
     pub info: WorkspaceInfo,
     pub db: WorkspaceDb,
@@ -32,6 +34,7 @@ pub struct WorkspaceRuntime {
 }
 
 pub struct AppRuntime {
+    goal_startup: goal_startup::Startup,
     config_store: ConfigStore,
     plugins: PluginHost,
     feishu_bots: RwLock<FeishuBots>,
@@ -55,6 +58,7 @@ impl AppRuntime {
         let detected_kind =
             updater::detect_binary_kind(std::env::current_exe().ok().as_deref()).to_string();
         let runtime = Self {
+            goal_startup: goal_startup::Startup::scan(&config_store),
             config_store,
             plugins,
             feishu_bots,
@@ -65,6 +69,11 @@ impl AppRuntime {
             restart_handler: RwLock::new(None),
         };
         Ok(runtime)
+    }
+
+    /// Boot evidence only. Re-read live state before any intervention.
+    pub fn goal_startup(&self) -> &goal_startup::Startup {
+        &self.goal_startup
     }
 
     pub fn global_dir(&self) -> &Path {

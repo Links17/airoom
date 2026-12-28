@@ -524,3 +524,6 @@ mod decisions;
 mod planning;
 #[path = "goals/residents.rs"]
 mod residents;
+
+#[path = "goals/startup.rs"]
+mod startup;

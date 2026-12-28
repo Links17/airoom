@@ -1,6 +1,7 @@
 //! Only a trusted host supplies business context and answers. Tickets are
 //! not tool grants. A scope change invalidates the previous generation, even
 //! when the original constraints are restored later.
+mod expiry;
 use super::{load_snapshot, stale_goal, GoalSnapshot, WorkspaceDb};
 use crate::error::{AiRoomError, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -56,7 +57,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
         );
         "#,
     )?;
-    Ok(())
+    expiry::migrate(conn)
 }
 
 fn invalid(msg: &str) -> AiRoomError {
@@ -92,7 +93,18 @@ fn validate_answer(answer: &Answer) -> Result<()> {
 
 impl WorkspaceDb {
     pub fn request_decision(&self, goal: &GoalSnapshot, key: DecisionKey) -> Result<Ticket> {
-        self.apply_decision(goal, key, None)
+        self.apply_decision(goal, key, None, None)
+    }
+
+    /// Bind a host deadline to a pending interaction. A repeated poll never
+    /// extends the deadline. Renewal after expiry creates a fresh generation.
+    pub fn request_decision_until(
+        &self,
+        goal: &GoalSnapshot,
+        key: DecisionKey,
+        expires_ms: i64,
+    ) -> Result<Ticket> {
+        self.apply_decision(goal, key, None, Some(expires_ms))
     }
 
     /// The host re-derives the current policy key independently of the
@@ -108,10 +120,49 @@ impl WorkspaceDb {
             return Err(invalid("decision belongs to another goal or revision"));
         }
         if current_key != &ticket.key {
+            // The host may be the first observer of a changed policy. Retire
+            // only the exact stored generation, never a newer decision or an
+            // unrelated question supplied by a delayed callback.
+            if current_key.criterion == ticket.key.criterion
+                && current_key.question == ticket.key.question
+            {
+                let mut conn = self.goals_mutex()?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let live = load_snapshot(&tx, &goal.id, None)?;
+                if live.revision != goal.revision || live.version != goal.version {
+                    return Err(stale_goal());
+                }
+                super::supervision::running(&tx, &live.id, live.revision)?;
+                let saved: Option<String> = tx
+                    .query_row(
+                        "SELECT key_json FROM goal_decisions WHERE goal_id=?1 AND revision=?2
+                     AND criterion=?3 AND question=?4 AND generation=?5",
+                        params![
+                            goal.id,
+                            goal.revision,
+                            ticket.key.criterion,
+                            ticket.key.question,
+                            ticket.generation
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(json) = saved {
+                    if serde_json::from_str::<DecisionKey>(&json)? == ticket.key {
+                        resolve(&tx, &live, current_key.clone(), None)?;
+                        tx.commit()?;
+                    }
+                }
+            }
             return Err(invalid("decision context changed"));
         }
         validate_answer(&answer)?;
-        self.apply_decision(goal, ticket.key.clone(), Some((ticket.generation, answer)))
+        self.apply_decision(
+            goal,
+            ticket.key.clone(),
+            Some((ticket.generation, answer)),
+            None,
+        )
     }
 
     fn apply_decision(
@@ -119,6 +170,7 @@ impl WorkspaceDb {
         goal: &GoalSnapshot,
         key: DecisionKey,
         submitted: Option<(i64, Answer)>,
+        expires_ms: Option<i64>,
     ) -> Result<Ticket> {
         let mut conn = self.goals_mutex()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -126,7 +178,11 @@ impl WorkspaceDb {
         if live.version != goal.version || live.revision != goal.revision {
             return Err(stale_goal());
         }
-        let ticket = resolve(&tx, &live, key, submitted)?;
+        super::supervision::running(&tx, &live.id, live.revision)?;
+        let mut ticket = resolve(&tx, &live, key, submitted)?;
+        if let Some(expires) = expires_ms {
+            ticket = expiry::bind(&tx, &ticket, expires, chrono::Utc::now().timestamp_millis())?;
+        }
         tx.commit()?;
         Ok(ticket)
     }
@@ -176,6 +232,11 @@ pub(super) fn resolve(
                     return Err(invalid("conflicting decision answer"));
                 }
                 return Ok(ticket);
+            }
+            if expiry::deadline(tx, &ticket)?
+                .is_some_and(|end| chrono::Utc::now().timestamp_millis() >= end)
+            {
+                return Err(invalid("interaction expired"));
             }
             ticket.answer = Some(new);
         } else {

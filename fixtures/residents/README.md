@@ -22,6 +22,16 @@ Disabling a binding preserves its history. Deletion clears its stored snapshots 
 
 The fixtures exercise local Rust APIs. They do not install a scheduler or enable a live service.
 
+## Discovering work at application startup
+
+`AppRuntime::with_config_store` inspects each registered local workspace before anyone opens a room. Read `AppRuntime::goal_startup()` for the result. The scan uses one read-only SQLite transaction per Goals database. It does not create missing databases, migrate chat data, open a room, run a model or acknowledge a notification.
+
+- A ready entry includes current revision controls, recovery checks, worker watches, pending dispatches, checkpoint requests, undelivered notices and unanswered interactions. A missing local worker handle means ownership is unknown.
+- A registry error is separate from an unavailable workspace. Check for duplicate identities, mismatched directory metadata or a database read error before proceeding. One unavailable workspace does not discard the others. Chat-only workspaces stay in the usual workspace list.
+- The startup inventory is a point-in-time observation. On a loaded workspace, use `WorkspaceDb::recovery_inventory()` to refresh it. Inspect each provider separately and validate the current watch before taking action. Do not publish the inventory to a room because it can include checkout paths and decision details.
+
+Use `request_decision_until` with a host-supplied absolute deadline in Unix milliseconds for a time-limited interaction. The existing `answer_decision` path checks the deadline in its transaction. A pending response at or after that time is refused. A fresh request after expiry rotates the generation. Repeated requests cannot extend a live deadline or invalidate a recorded answer for the same context. Tool approvals remain outside this mechanism.
+
 ## Supervising a writer without an open room
 
 Use `configure_supervision` with the current goal snapshot and supervision settings version to set budgets or pause, resume or cancel a revision. Cancellation is final for that revision. A new dispatch captures its budgets at claim time. Defaults are 60 seconds to acknowledge, 5 minutes between progress observations, 60 seconds for delivery and 10 minutes for owner verification.
@@ -71,4 +81,4 @@ Use a durable provider database for Git leases and artifacts. Keep it private an
 2. On restart, read `pending_workspace_checkpoints` alongside the recovery queue. Resolve the provider using the trusted project registry. Resume a pending source check with the original ID. If a restore request is present, use its pinned output and owner. Never pass a managed checkpoint to the generic receipt API.
 3. Call `restore_workspace_checkpoint` only with a fresh output and a confirmed base. The provider reserves one destination. A retry checks the exact same lease and working files. It never overwrites the source. If the host stopped before recording the allocated checkout identity, inspect the reservation and retained files. An uncertain application with different bytes stays blocked. A successful restore requires a new independent review before export.
 
-A Git checkpoint covers the binary diff from the base, including trackable new files. It excludes ignored files, index staging state, process memory and approvals. The host still owns retention, process supervision and notification delivery. This fixture does not install a startup service.
+A Git checkpoint covers the binary diff from the base, including trackable new files. It excludes ignored files, index staging state, process memory and approvals. The host still owns retention, process supervision and notification delivery. The startup scan never restores files automatically.

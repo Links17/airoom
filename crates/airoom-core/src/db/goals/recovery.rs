@@ -6,6 +6,7 @@ mod checkpoints;
 pub(super) use checkpoints::ready as checkpoint_ready;
 pub use checkpoints::{PendingCheckpoint, RestoreRequest};
 mod journal;
+pub(super) use journal::notices;
 mod repair;
 
 use super::{leases::Lease, WorkspaceDb};
@@ -147,6 +148,10 @@ impl WorkspaceDb {
     /// payloads. Never assume that an incomplete attempt is still running.
     pub fn goal_recovery_queue(&self) -> Result<Vec<Recovery>> {
         let conn = self.goals_mutex()?;
+        Self::goal_recovery_queue_in(&conn)
+    }
+
+    pub(in crate::db::goals) fn goal_recovery_queue_in(conn: &Connection) -> Result<Vec<Recovery>> {
         let mut stmt = conn.prepare(
             "SELECT a.goal_id,a.revision,a.trace,a.completion_json,o.id,o.intent_json,o.receipt,w.candidate
              FROM goal_attempts a

@@ -148,7 +148,7 @@ pub(super) fn unfinished(conn: &Connection) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-pub(super) fn notices(conn: &Connection, after: i64) -> Result<Vec<Notice>> {
+pub(in crate::db::goals) fn notices(conn: &Connection, after: i64) -> Result<Vec<Notice>> {
     let mut stmt = conn.prepare(
         "SELECT seq, operation_id, finished FROM goal_operation_events \
          WHERE delivered = 0 AND seq > ?1 ORDER BY seq",

@@ -334,3 +334,215 @@ fn candidate_match_returns_verification_target_without_new_unit() {
     assert_eq!(route.candidate, Some(candidate));
     assert!(s.entries().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn triage_follows_existing_goal_and_only_approved_engineering_wake_dispatches() {
+    use crate::db::goals::residents::{
+        triage::{Action, Brief, Input, Rubric, Signals, Signature, Source, SourceStatus},
+        wake::{Scan, Trigger},
+        Completion, Editor, Escalation, Handoff, Mission, Role as ResidentRole,
+    };
+    let (dir, rt) = setup();
+    let a = Project::open(&rt, dir.path(), "morning");
+    let editor = Editor {
+        actor: Uuid::new_v4(),
+        can_edit: true,
+    };
+    let triage = a
+        .host
+        .bind_resident(
+            &editor,
+            Mission {
+                role: ResidentRole::Triage,
+                handoff: Handoff::Engineering,
+                completion: Completion::RankedFeedback,
+                escalation: Escalation::RiskOrBlocked,
+            },
+            1,
+        )
+        .unwrap();
+    let owner = resident(&a.host);
+    assert!(a
+        .host
+        .configure_engineering_wake(&editor, &triage, None, "feed", 100, 0, true)
+        .is_err());
+    let schedule = a
+        .host
+        .configure_engineering_wake(&editor, &owner, None, "feed", 100, 0, true)
+        .unwrap();
+    let access = source();
+    let id = report(&a, &access);
+    let reports = [Input {
+        access: &access,
+        report: &id,
+        owner: Some(owner.id),
+        signature: Some(Signature {
+            version: [1; 32],
+            symptom: [2; 32],
+            evidence: [3; 32],
+        }),
+        signals: Signals {
+            widespread: Some(true),
+            reproduced: Some(true),
+            urgent: Some(true),
+            workaround: Some(false),
+            confirmed: true,
+        },
+    }];
+    let brief = Brief {
+        resident: &triage,
+        repository: access.repository,
+        audience: access.audience,
+        escalation: Uuid::new_v4(),
+        due_ms: 1000,
+        rubric: Rubric::default(),
+        sources: &[SourceStatus {
+            source: Source::GitHub,
+            failure: None,
+        }],
+        reports: &reports,
+    };
+    let initial = a
+        .host
+        .preview_triage(&brief, 110)
+        .unwrap()
+        .incidents
+        .remove(0);
+    assert_eq!(initial.action, Action::Assign);
+    assert!(a.host.prepare_report_wake(&access, &id, &schedule).is_err());
+    let mut s = rt.goal_scheduler(budget()).unwrap();
+    let route = s
+        .assign_report(
+            &a.workspace,
+            &a.host,
+            &access,
+            Assignment {
+                report: &id,
+                target: Match::Existing(&a.goal),
+                platform: Platform::Local,
+            },
+        )
+        .unwrap();
+    let follow = a
+        .host
+        .preview_triage(&brief, 112)
+        .unwrap()
+        .incidents
+        .remove(0);
+    assert_eq!(follow.action, Action::FollowGoal);
+    assert_eq!(follow.goal.as_deref(), Some(a.goal.id.as_str()));
+    assert!(a
+        .host
+        .claim_triage_action(
+            &brief,
+            &initial,
+            113,
+            Destination::Tracker(Uuid::new_v4()),
+            None
+        )
+        .is_err());
+    assert!(s.entries().unwrap().is_empty());
+    let scan = || {
+        let schedule = a.host.resident_schedule(owner.id).unwrap().unwrap();
+        let input = a.host.prepare_report_wake(&access, &id, &schedule).unwrap();
+        (schedule, Scan::Report(input))
+    };
+    let event = Trigger::Event(Uuid::new_v4());
+    // Simulate an out-of-band restore between preparation and commit.
+    let restore = rt
+        .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap();
+    let other = a.host.create_goal(a.goal.spec.clone()).unwrap();
+    let map = |goal: &str| {
+        assert_eq!(
+            restore
+                .execute(
+                    "UPDATE goal_report_routes SET goal=?1 WHERE report=?2",
+                    params![goal, id]
+                )
+                .unwrap(),
+            1
+        )
+    };
+    let (state, stale) = scan();
+    map(&other.id);
+    assert!(s
+        .wake(&a.workspace, &a.host, &state, 114, event, stale)
+        .is_err());
+    assert_eq!(a.host.resident_schedule(owner.id).unwrap(), Some(state));
+    map(&a.goal.id);
+    let (state, approval) = scan();
+    let run = s
+        .wake(&a.workspace, &a.host, &state, 114, event, approval)
+        .unwrap()
+        .unwrap();
+    assert_eq!((run.created, run.updated), (0, 1));
+    let (state, approval) = scan();
+    assert!(s
+        .wake(&a.workspace, &a.host, &state, 115, event, approval)
+        .unwrap()
+        .is_none());
+    let queued = s
+        .queue_pending_wakes(&a.workspace, &a.host, owner.id, "p", 116)
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].0.goal, a.goal.id);
+    assert!(queued[0].1.is_ok());
+    map(&other.id);
+    assert!(s.reserve(&[a.route()]).unwrap().is_none());
+    map(&a.goal.id);
+    let grant = TransferGrant {
+        report: &id,
+        repository: access.repository,
+        audience: access.audience,
+    };
+    let lock = s
+        .change_platform(
+            &a.workspace,
+            &a.host,
+            grant,
+            &route,
+            Transition::Freeze(Platform::External(Uuid::new_v4())),
+        )
+        .unwrap();
+    assert!(s.reserve(&[a.route()]).unwrap().is_none());
+    s.change_platform(
+        &a.workspace,
+        &a.host,
+        grant,
+        &lock,
+        Transition::Rollback(proof(&lock)),
+    )
+    .unwrap();
+    assert!(s.reserve(&[a.route()]).unwrap().is_none());
+    let (state, approval) = scan();
+    s.wake(
+        &a.workspace,
+        &a.host,
+        &state,
+        117,
+        Trigger::Manual(Uuid::new_v4()),
+        approval,
+    )
+    .unwrap()
+    .unwrap();
+    let p = s.reserve(&[a.route()]).unwrap().unwrap();
+    let w = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    w.0.notify_one();
+    let policy = policy(&a, "p");
+    s.dispatch_resident(
+        &a.host,
+        &p,
+        task(&a, &owner, &policy),
+        &w,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    s.settle(&a.host, &p, clean(), complete()).unwrap();
+    assert!(a.host.pending_wakes(owner.id).unwrap().is_empty());
+    let latest = a.host.resident_schedule(owner.id).unwrap().unwrap();
+    assert!(a.host.prepare_report_wake(&access, &id, &latest).is_err());
+    assert_eq!(w.1.load(Ordering::SeqCst), 1);
+    assert_eq!(s.entries().unwrap().len(), 1);
+}

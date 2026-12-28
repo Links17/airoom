@@ -13,11 +13,23 @@ Receiving a request records its owner. Launching a worker takes a separate, expl
 ## Dispatch and acceptance
 
 1. A trusted host reserves a worker under the shared scheduler. Supply a fresh `DispatchGrant` and call `dispatch_room` with the exact acknowledged request. The initial path accepts approved text without attachments. The scheduler records the ticket and trace before the workspace transaction commits the writer, dispatch and source link together. Never dispatch from a replayed receipt. A failed claim must be reconciled before the supervisor aborts the ticket.
-2. For a lost worker, follow the scheduler's replacement procedure and supply fresh retry permission. The source, resident binding and supervision proof must still match. A direct unscheduled retry cannot inherit a room request. The reviewed patch path needs a separate room adapter.
+2. For a lost worker, follow the scheduler's replacement procedure and supply fresh retry permission. The source, resident binding and supervision proof must still match. A direct unscheduled retry cannot inherit a room request. A reviewed patch goes through `dispatch_room_repair` with a separate grant.
 3. Read `progress` to recover each dispatch ID, trace, ticket, requested model, observation status and evidence. A missing worker acknowledgement and overdue owner delivery are distinct from pending user decisions. Reading never starts a turn or sends a message. An authorized supervisor can call `publish_transition` to record a fixed, deduplicated reply in the original local thread.
 4. Worker output approval permits the existing candidate workflow to proceed. Run `review_resident_bug` against the clean Git candidate with a complete independent report set. Then call `accept_verified` with the expected version, exact event ID, fresh action permission and the trusted checkout. A changed head, pending decision, changed revision or newer check prevents stale signoff. This records local acceptance only. Repository review and release remain separate.
 
-Current scope is the trusted Rust host. No remote client should serialize these internal types directly. Client access, action-specific command authorization and decision cards require a dedicated adapter.
+## Read a request after reconnecting
+
+Use `api.readRoomProgress(workspaceId, { room, goal, source, revision })` in the UI client. The desktop command, HTTP handler and SSH forwarding share the same `goal_sync` request. An example request for a synthetic thread follows.
+
+```json
+{"op":"room_progress","room":"project","goal":"goal","source":"user-message"}
+```
+
+The server requires workspace control access and an intact local user message that matches the original receipt in the linked group. It chooses the actor and the clock. A read-only observer, changed source, detached thread or superseded revision cannot recover these details. The client also checks the expected revision before using the response. This path is for the workspace operator's own local requests. It does not authenticate a remote chat identity.
+
+The reply contains the source acknowledgement and owner, then an ordered list of attempts. `ResultRecorded` can still have `owner_delivery_overdue` set. The source acknowledgement is independent of the worker's `ack_overdue` flag. Neither deadline asks the user a question. Only a matching `Accepted` attempt has a current acceptance event. Check references are limited to matching SHA-256 artifact identifiers. Raw report bodies and workspace paths stay local.
+
+Reading this projection opens SQLite read-only and cannot retry work, acknowledge an output or start a conversation. The API is available to clients. An interactive room card and its action permissions are separate work.
 
 ## Verification
 

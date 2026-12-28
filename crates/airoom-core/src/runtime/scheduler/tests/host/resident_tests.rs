@@ -350,6 +350,42 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
     let ids = [binding.id];
     let ar = access(&a, &room, &ids);
     let r = ar.receive("source", &a.goal.id, 1, &ids, 10).unwrap();
+    use crate::runtime::goal_client::{Access as Rights, Request};
+    let query = || Request::RoomProgress {
+        room: room.clone(),
+        goal: a.goal.id.clone(),
+        source: "source".into(),
+    };
+    let read_client = || {
+        let snapshot = rt.goal_frame(&a.workspace, None).unwrap();
+        let desktop = rt.desktop_goal_sync(&a.workspace, query()).unwrap();
+        let web = rt
+            .client_goal_sync(&a.workspace, query(), Rights::Control)
+            .unwrap();
+        assert_eq!(desktop, web);
+        assert_eq!(snapshot, rt.goal_frame(&a.workspace, None).unwrap());
+        desktop
+    };
+    assert!(rt
+        .client_goal_sync(&a.workspace, query(), Rights::Observe)
+        .is_err());
+    assert!(rt
+        .desktop_goal_sync(
+            &a.workspace,
+            Request::RoomProgress {
+                room: "other".into(),
+                goal: a.goal.id.clone(),
+                source: "source".into()
+            }
+        )
+        .is_err());
+    let initial = read_client();
+    assert_eq!(
+        initial["acknowledgement"],
+        serde_json::json!(r.acknowledgement)
+    );
+    assert_eq!(initial["owner"], serde_json::json!(binding.id));
+    assert_eq!(initial["runs"], serde_json::json!([]));
     let grant = DispatchGrant {
         access: &ar,
         source: "source",
@@ -373,6 +409,7 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
     assert_eq!(active.runs[0].phase, RoomPhase::Running);
     assert!(!active.runs[0].ack_overdue);
     assert_eq!(active, read());
+    assert_eq!(read_client()["runs"][0]["phase"], "Running");
     assert!(ar
         .publish_transition(&a.goal.id, "source", true, 12)
         .unwrap()
@@ -386,7 +423,7 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
     assert!(read().runs[0].model_confirmed);
     // A new read handle must recover the result even if the notification was lost.
     let db = rt
-        .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .unwrap();
     let reader = WorkspaceDb::goal_host_connection(db);
     let remote = Access {
@@ -396,6 +433,20 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
     };
     let reconnect = || remote.progress(&a.goal.id, "source", i64::MAX).unwrap();
     assert_eq!(reconnect(), read());
+    let replay = read_client();
+    assert_eq!(replay["runs"][0]["phase"], "ResultRecorded");
+    assert_eq!(replay["runs"][0]["acceptance"], serde_json::Value::Null);
+    assert_eq!(replay["runs"][0]["trace"], trace);
+    // The domain read above advances to i64::MAX. The client uses the
+    // trusted server clock and cannot supply a deadline in the request.
+    let now = chrono::Utc::now().timestamp_millis();
+    let live = remote.progress(&a.goal.id, "source", now).unwrap();
+    assert_eq!(
+        replay["runs"][0]["owner_delivery_overdue"],
+        live.runs[0].owner_delivery_overdue
+    );
+    assert_eq!(replay["runs"][0]["ack_overdue"], false);
+
     assert!(ar
         .publish_transition(&a.goal.id, "source", true, 12)
         .unwrap()
@@ -489,7 +540,22 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
     );
     assert_eq!(reconnect().runs[0].phase, RoomPhase::Accepted);
     assert_eq!(reconnect().runs[0].acceptance, Some(id));
+    let confirmed = read_client();
+    assert_eq!(confirmed["runs"][0]["phase"], "Accepted");
+    assert_eq!(confirmed["runs"][0]["acceptance"], serde_json::json!(id));
+    assert_eq!(confirmed["runs"][0]["evidence"][0]["artifact"], artifact);
+    assert_eq!(confirmed["runs"][0]["evidence"][0]["digest"], digest);
+    assert!(!confirmed.to_string().contains(repo.to_str().unwrap()));
     assert_eq!(reconnect(), read());
+    crate::web::assert_room_replay(
+        AppRuntime::with_config_store(rt.config_store.clone()).unwrap(),
+        &a.workspace,
+        &room,
+        &a.goal.id,
+        "source",
+        &confirmed,
+    )
+    .await;
     let mut failed = fresh.checks[0].clone();
     failed.outcome = crate::db::goals::Outcome::Failed;
     failed.digest = "f".repeat(64);
@@ -497,9 +563,18 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
         .record_goal_check(&fresh.id, fresh.version, 1, failed)
         .unwrap();
     assert_ne!(reconnect().runs[0].phase, RoomPhase::Accepted);
+    assert!(read_client()["runs"][0]["acceptance"].is_null());
     assert!(ar
         .accept_verified("source", event, fresh.version, &repo, true, 17)
         .is_err());
+    rt.goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap()
+        .execute(
+            "UPDATE messages SET content='changed' WHERE id='source'",
+            [],
+        )
+        .unwrap();
+    assert!(rt.desktop_goal_sync(&a.workspace, query()).is_err());
 }
 
 #[tokio::test]
@@ -636,4 +711,62 @@ async fn room_retry_needs_fresh_permission_and_keeps_both_event_ids() {
     assert_ne!(progress.runs[0].event, progress.runs[1].event);
     assert_eq!(progress.runs[1].ticket, next.id);
     assert_eq!(progress.runs[1].phase, RoomPhase::ResultRecorded);
+}
+
+#[test]
+fn room_operator_replay_rejects_detached_or_superseded_threads() {
+    use crate::runtime::goal_client::Request;
+    for revise in [false, true] {
+        let (dir, rt) = setup();
+        let mut a = Project::open(&rt, dir.path(), "a");
+        let room = setup_room(&mut a);
+        let binding = resident(&a.host);
+        let ids = [binding.id];
+        let ar = access(&a, &room, &ids);
+        let received = ar
+            .receive("source", &a.goal.id, a.goal.revision, &ids, 10)
+            .unwrap();
+        let read = || {
+            rt.desktop_goal_sync(
+                &a.workspace,
+                Request::RoomProgress {
+                    room: room.clone(),
+                    goal: a.goal.id.clone(),
+                    source: "source".into(),
+                },
+            )
+        };
+        let proof = read().unwrap();
+        assert_eq!(
+            proof["acknowledgement"],
+            serde_json::json!(received.acknowledgement)
+        );
+        let db = rt
+            .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap();
+        db.execute("UPDATE rooms SET is_paused=1 WHERE id=?1", [&room])
+            .unwrap();
+        assert_eq!(read().unwrap(), proof);
+        db.execute("UPDATE rooms SET is_paused=0 WHERE id=?1", [&room])
+            .unwrap();
+        let latest = a.host.goal_snapshot(&a.goal.id, None).unwrap();
+        if revise {
+            let mut spec = latest.spec.clone();
+            spec.title = "updated".into();
+            a.host
+                .revise_goal(&latest.id, latest.version, spec)
+                .unwrap();
+        } else {
+            let detached = a
+                .host
+                .set_goal_room(&latest.id, latest.version, &room, false)
+                .unwrap();
+            assert!(read().is_err());
+            a.host
+                .set_goal_room(&latest.id, detached.version, &room, true)
+                .unwrap();
+        }
+        assert!(read().is_err());
+        assert!(a.host.goal_snapshot(&latest.id, None).is_ok());
+    }
 }

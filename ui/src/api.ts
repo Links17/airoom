@@ -1,3 +1,4 @@
+import { matchRoomProgress, type RoomProgress, type RoomSource } from './goalRoom';
 import type { Cursor, Frame, GoalCommand, GoalReceipt } from './goalSync';
 import type { GoalProgress } from './goalProgress';
 import { desktop, listenSsh, sshRequest, sshWindow, type SshConnection } from './ssh';
@@ -122,7 +123,8 @@ function qs(params: Record<string, string | number | null | undefined>): string 
 
 function goalSync<T>(
   workspaceId: string,
-  request: { op: 'read'; after: Cursor | null } | { op: 'submit'; command: GoalCommand },
+  request: { op: 'read'; after: Cursor | null } | { op: 'submit'; command: GoalCommand }
+    | { op: 'room_progress'; room: string; goal: string; source: string },
   signal?: AbortSignal,
 ) {
   return isTauriEnv()
@@ -137,6 +139,11 @@ function goalSync<T>(
 export const api = {
   readGoals: (workspaceId: string, after: Cursor | null, signal?: AbortSignal) =>
     goalSync<Frame>(workspaceId, { op: 'read', after }, signal),
+  readRoomProgress: async (workspaceId: string, expected: RoomSource, signal?: AbortSignal) => {
+    const { room, goal, source, revision } = expected;
+    const value = await goalSync<RoomProgress>(workspaceId, { op: 'room_progress', room, goal, source }, signal);
+    return matchRoomProgress({ room, goal, source, revision }, value);
+  },
   submitGoal: (workspaceId: string, command: GoalCommand) =>
     goalSync<GoalReceipt>(workspaceId, { op: 'submit', command }),
 

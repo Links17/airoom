@@ -329,3 +329,46 @@ pub(crate) async fn assert_transport_replay(
         assert_eq!(quiet["goals"], json!([]));
     }
 }
+
+pub(crate) async fn assert_room_replay(
+    runtime: AppRuntime,
+    workspace: &str,
+    room: &str,
+    goal: &str,
+    source: &str,
+    expected: &Value,
+) {
+    let rt = Arc::new(runtime);
+    let body = json!({"op":"room_progress","room":room,"goal":goal,"source":source});
+    assert_eq!(desktop(&rt, workspace, body.clone()), *expected);
+    let web = access(workspace, false, workspace);
+    assert_eq!(
+        rt.client_goal_sync(
+            workspace,
+            serde_json::from_value(body.clone()).unwrap(),
+            web
+        )
+        .unwrap(),
+        *expected
+    );
+    let token = Some("test-only");
+    assert_eq!(
+        send(rt.clone(), workspace, token, token, body.clone())
+            .await
+            .0,
+        403
+    );
+    for field in ["member", "actor", "can_request", "now_ms"] {
+        let mut altered = body.clone();
+        altered[field] = json!(true);
+        assert_eq!(
+            send(rt.clone(), workspace, token, token, altered).await.0,
+            400
+        );
+    }
+    if cfg!(unix) {
+        let (status, response) = send(rt, workspace, None, None, body).await;
+        assert_eq!(status, 200);
+        assert_eq!(response, *expected);
+    }
+}

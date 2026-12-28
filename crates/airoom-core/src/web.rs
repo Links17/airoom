@@ -1,6 +1,6 @@
 mod goal_transport;
 #[cfg(test)]
-pub(crate) use goal_transport::tests::assert_transport_replay;
+pub(crate) use goal_transport::tests::{assert_room_replay, assert_transport_replay};
 use crate::error::{AiRoomError, Result};
 use crate::models::{
     CreateRoomInput, FeishuConfig, GlobalConfig, RemoteServerStatus, Room, SendImageInput,

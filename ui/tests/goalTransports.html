@@ -8,6 +8,10 @@
   const calls = [];
   const workspaceId = 'one two';
   const cursor = { stream: 'fixture', seq: 10 };
+  const source = { room: 'project', goal: 'goal', source: 'thread' };
+  const status = { ...source, revision: 2, acknowledgement: 'ack', owner: 'engineering',
+    owner_question: null, runs: [], pending: [] };
+  const reply = () => calls.at(-1).op === 'room_progress' ? status : { cursor };
   const command = { id: 'request', goal: 'goal', expected_control: 0, expected_version: 1, change: { kind: 'pause' } };
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   const check = (path, method, body) => {
@@ -27,7 +31,7 @@
             assert(name === 'goal_sync' && args.workspaceId === workspaceId, 'wrong desktop command');
             calls.push(args.request);
           }
-          return { cursor };
+          return reply();
         },
       };
     }
@@ -35,11 +39,13 @@
     window.fetch = async (path, options) => {
       assert(mode === 'web', 'unexpected direct HTTP request');
       check(path, options.method, options.body);
-      return new Response(JSON.stringify({ cursor }));
+      return new Response(JSON.stringify(reply()));
     };
     assert((await api.readGoals(workspaceId, cursor)).cursor.seq === 10, 'lost frame');
+    const recovered = await api.readRoomProgress(workspaceId, { ...source, revision: 2, member: true });
+    assert(recovered.acknowledgement === 'ack', 'lost acknowledgement');
     await api.submitGoal(workspaceId, command);
-    assert(JSON.stringify(calls) === JSON.stringify([{ op: 'read', after: cursor }, { op: 'submit', command }]), 'bad request or duplicate launch');
+    assert(JSON.stringify(calls) === JSON.stringify([{ op: 'read', after: cursor }, { op: 'room_progress', ...source }, { op: 'submit', command }]), 'bad request or duplicate launch');
     result.textContent = 'PASS';
   } catch (error) {
     result.textContent = String(error);

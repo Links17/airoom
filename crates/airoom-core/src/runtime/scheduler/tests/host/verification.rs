@@ -270,7 +270,11 @@ fn altered_definition_and_missing_runtime_never_credit_a_required_check() {
         .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .unwrap();
     let provider = GitProvider::new(&db, &repo, &pool);
-    a.add(&mut s, &requests(&batch, "check"));
+    let mut assignments = requests(&batch, "check");
+    assignments[1]
+        .exclusive
+        .push(Resource::Device("mac".into()));
+    a.add(&mut s, &assignments);
     for i in 0..2 {
         let p = s.reserve(&[a.route()]).unwrap().unwrap();
         assert!(s
@@ -484,3 +488,5 @@ fn receipt_requires_current_invocation_and_settled_ticket_after_export() {
         .is_err());
 }
 mod critique;
+
+mod quality;

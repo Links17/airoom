@@ -146,6 +146,24 @@ fn ux_choice_is_scoped_to_a_single_unit_and_design_generation() {
         .host
         .choose_design(&a.goal, &other, actor, "next")
         .is_err());
+    let db = rt
+        .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER skip_selection BEFORE UPDATE ON goal_decisions
+        BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let skipped = a.host.choose_design(&a.goal, &first, actor, "next");
+    db.execute_batch("DROP TRIGGER skip_selection").unwrap();
+    assert!(skipped.is_err(), "confirmed an unrecorded design choice");
+    assert_eq!(
+        a.host
+            .design_review(&a.goal.id, a.goal.revision, &first.unit)
+            .unwrap()
+            .as_ref(),
+        Some(&first)
+    );
     let answer = a
         .host
         .choose_design(&a.goal, &first, actor, "next")
@@ -186,6 +204,45 @@ fn ux_choice_is_scoped_to_a_single_unit_and_design_generation() {
     assert!(s
         .review_design(&a.workspace, &a.host, &a.goal, rule(), newer.version, None)
         .is_err());
+
+    db.execute_batch(
+        "CREATE TRIGGER skip_design_trace BEFORE INSERT ON goal_design_writers
+        BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let u = &p.job.unit;
+    let pin = a.host.design_ready(
+        &a.goal.id,
+        a.goal.revision,
+        &u.id,
+        &u.outputs,
+        &u.refs,
+        Some("test-run"),
+    );
+    db.execute_batch("DROP TRIGGER skip_design_trace").unwrap();
+    assert!(
+        pin.is_err(),
+        "launched a design writer without a durable trace"
+    );
+    db.execute_batch(
+        "CREATE TRIGGER skip_withdrawal BEFORE UPDATE ON goal_design_reviews
+        BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    assert!(
+        a.host
+            .withdraw_design(&a.goal, &approved, actor, "Layout changed")
+            .is_err(),
+        "claimed withdrawal while the original grant was still active"
+    );
+    assert_eq!(
+        a.host
+            .design_review(&a.goal.id, a.goal.revision, &approved.unit)
+            .unwrap()
+            .as_ref(),
+        Some(&approved)
+    );
+    db.execute_batch("DROP TRIGGER skip_withdrawal").unwrap();
 
     let withdrawn = a
         .host

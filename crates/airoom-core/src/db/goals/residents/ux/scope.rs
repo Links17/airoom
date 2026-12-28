@@ -66,7 +66,14 @@ impl WorkspaceDb {
             return Ok(false);
         }
         if let Some(trace) = trace {
-            tx.execute("INSERT INTO goal_design_writers(trace,goal,revision,unit,version) VALUES(?1,?2,?3,?4,?5)",params![trace,id,rev,r.unit,r.version])?;
+            let inserted = tx.execute(
+                "INSERT INTO goal_design_writers(trace,goal,revision,unit,version)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![trace, id, rev, r.unit, r.version],
+            )?;
+            if inserted != 1 {
+                return Err(invalid("design writer trace was not recorded"));
+            }
             tx.commit()?;
         }
         Ok(true)

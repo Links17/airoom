@@ -87,3 +87,17 @@ fn invisible_labels_and_markup_in_baseline_are_rejected() {
     .render()
     .is_err());
 }
+
+#[test]
+fn verify_bytes_requires_the_exact_nonempty_screenshot() {
+    let capture = |data: &[u8]| Capture {
+        width: 390,
+        screenshot: format!("artifact://sha256/{:x}", Sha256::digest(data)),
+        interaction: "Open details".into(),
+        mismatch: None,
+    };
+    let mobile = capture(b"mobile");
+    assert!(mobile.verify_bytes(b"mobile").is_ok());
+    assert!(mobile.verify_bytes(b"desktop").is_err());
+    assert!(capture(b"").verify_bytes(b"").is_err());
+}

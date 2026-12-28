@@ -264,7 +264,7 @@ pub(super) fn resolve(
         return Err(invalid("unknown decision ticket"));
     }
 
-    tx.execute(
+    let changed = tx.execute(
         "INSERT INTO goal_decisions(goal_id,revision,criterion,question,generation,key_json,answer_json)
          VALUES (?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(goal_id,revision,criterion,question) DO UPDATE SET
@@ -272,6 +272,9 @@ pub(super) fn resolve(
         params![goal.id,goal.revision,ticket.key.criterion,ticket.key.question,ticket.generation,
             serde_json::to_string(&ticket.key)?,ticket.answer.as_ref().map(serde_json::to_string).transpose()?]
     )?;
+    if changed != 1 {
+        return Err(invalid("decision was not recorded"));
+    }
     // Only actual changes reach this point. Polling an existing question or
     // replaying its recorded answer must preserve any later, fresh signoff.
     super::residents::rooms::decision_changed(tx, goal)?;

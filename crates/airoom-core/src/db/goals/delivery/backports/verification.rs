@@ -64,17 +64,22 @@ impl WorkspaceDb {
         if route.head != sha || !valid_policy(p) {
             return Err(invalid("candidate or policy mismatch"));
         }
-        if self
-            .with_candidate(b, checkout, p, |_, _, _| Ok(()))?
-            .is_err()
-        {
-            return Err(invalid("release candidate has not passed local checks"));
-        }
-        if matches!(r.stage, Stage::Candidate { .. }) {
-            let mut next = r.clone();
-            next.stage = Stage::Verified { sha, batch: b.id() };
-            r = self.update_backport(&r, next)?;
-        }
+        // A decision or a competing update must not slip between the local
+        // eligibility check and recording the verified release candidate.
+        self.with_candidate(b, checkout, p, |tx, _, _| {
+            if load(tx, id)? != r {
+                return Err(invalid("target changed"));
+            }
+            if matches!(r.stage, Stage::Candidate { .. }) {
+                r.stage = Stage::Verified { sha, batch: b.id() };
+                save(tx, &r)?;
+            }
+            Ok(())
+        })?
+        .map_err(|stop| match stop {
+            Preview::Blocked(reason) => invalid(reason),
+            _ => invalid("release candidate has not passed local checks"),
+        })?;
         if let Progress::Integrated(record) =
             self.advance_scoped(b, checkout, p, adapter, Some(id))?
         {

@@ -255,7 +255,7 @@ impl WorkspaceDb {
         if !matches!(prior.result(), None | Some(ResultKind::Queued)) {
             return Err(invalid("delivery already has a different terminal receipt"));
         }
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE goal_delivery_operations SET receipt=?1,pending=?2 WHERE operation=?3",
             params![
                 serde_json::to_string(&receipt)?,
@@ -263,6 +263,9 @@ impl WorkspaceDb {
                 id
             ],
         )?;
+        if changed != 1 {
+            return Err(invalid("delivery acknowledgement was not recorded"));
+        }
         prior.receipt = Some(receipt);
         tx.commit()?;
         Ok(prior)
@@ -319,16 +322,25 @@ pub(super) fn feedback(db: &Connection, pin: Pin, pull: u64, f: Finding) -> Resu
         remaining,
         route,
     };
-    db.execute(
+    let record = serde_json::to_string(&item)?;
+    let changed = db.execute(
         "INSERT INTO goal_review_feedback(goal,revision,identity,record) VALUES(?1,?2,?3,?4)
          ON CONFLICT(identity) DO UPDATE SET record=excluded.record WHERE record<>excluded.record",
-        params![
-            item.pin.goal,
-            item.pin.revision,
-            key,
-            serde_json::to_string(&item)?
-        ],
+        params![item.pin.goal, item.pin.revision, key, record],
     )?;
+    if changed == 0 {
+        // The conditional upsert also skips an exact replay. Only that case
+        // can report the feedback as available for a later repair.
+        let same: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_review_feedback
+             WHERE goal=?1 AND revision=?2 AND identity=?3 AND record=?4)",
+            params![item.pin.goal, item.pin.revision, key, record],
+            |row| row.get(0),
+        )?;
+        if !same {
+            return Err(invalid("review feedback was not recorded"));
+        }
+    }
     Ok(item)
 }
 impl WorkspaceDb {

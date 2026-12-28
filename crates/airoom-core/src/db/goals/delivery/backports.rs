@@ -136,7 +136,7 @@ fn load(db: &Connection, id: Uuid) -> Result<Record> {
 }
 fn save(db: &Connection, r: &Record) -> Result<()> {
     let req = &r.request;
-    db.execute(
+    let changed = db.execute(
         "INSERT INTO goal_backports(id,repository,change_sha,target,goal,revision,record)
         VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET record=excluded.record",
         params![
@@ -149,6 +149,9 @@ fn save(db: &Connection, r: &Record) -> Result<()> {
             serde_json::to_string(r)?
         ],
     )?;
+    if changed != 1 {
+        return Err(invalid("backport state was not recorded"));
+    }
     Ok(())
 }
 fn source(db: &Connection, goal: &str, revision: i64, operation: Uuid) -> Result<Recorded> {

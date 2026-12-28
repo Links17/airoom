@@ -22,4 +22,19 @@ Select one current engineering binding, an acknowledgement deadline and an escal
 - Use the recovery protocol in [shadow intake](shadow-intake.md) for lost responses. A provider receipt is distinct from the selected owner's reply. Record the latter with `acknowledge_triage` and the authenticated owner, operation and object. Late replies remain distinguishable from on-time replies. Only the initial ticket and owner message are modeled. There is no ticket editing or automatic escalation transport.
 - A separately approved engineering assignment may reuse the goal with `prepare_report_wake`, `Scan::Report` and the [wake API](wakes.md). This path accepts fresh local first revisions without attempts or candidates. Check the current route and renew approval after a platform transfer. Never convert a triage preview or message text directly into a worker request.
 
+## Following owner replies
+
+The tracker claim, channel claim and owner reply are separate operations. A new claim commits only with its exact incident-to-report mapping. A channel claim also needs its durable owner, deadline and escalation target. If a write is skipped, the transaction rolls back before a caller can send anything.
+
+| Preview action | Host behavior |
+| --- | --- |
+| `ReconcileTicket` | Look up the original tracker operation before notifying the owner. |
+| `ReconcileMessage` | Look up the original channel operation. Do not send another message. |
+| `AwaitOwner` | The provider confirmed delivery. Wait for a separately authenticated reply from the assigned owner. |
+| `Acknowledged` or `LateAcknowledgement` | Keep the recorded reply and classify it against the original deadline. |
+| `Escalate` | Present the saved local escalation target. A missing owner triggers this immediately while a reply is outstanding. Otherwise it applies at the original deadline, including when delivery remains unconfirmed. |
+| `Review` | Resolve inconsistent evidence or a changed recipient. A replacement cannot inherit the original reply. |
+
+Use `Preview::next_handoff_ms()` to arm one timer for the earliest pending handoff in the supplied reports. Run `preview_triage` again on receipt, ownership change, source recovery or expiry. A new brief cannot postpone an issued deadline or redirect its escalation. The preview does not poll, send messages or start work. The host must authenticate the actual reply before calling `acknowledge_triage`. A delivery callback must only reconcile the provider operation.
+
 Run `cargo test --locked -p airoom-core --lib triage` for clock, grouping, recovery, owner acknowledgement and the handoff to an isolated synthetic worker.

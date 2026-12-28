@@ -82,9 +82,19 @@ impl WorkspaceDb {
                 ON CONFLICT(incident) DO NOTHING",
                 params![expected.id, expected.anchor],
             )?;
+            // The ticket and the later message share one anchor. A no-op
+            // insert is valid only if the exact mapping already exists.
+            let anchored: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM triage_anchors WHERE incident=?1 AND report=?2)",
+                params![expected.id, expected.anchor],
+                |row| row.get(0),
+            )?;
+            if !anchored {
+                return Err(invalid("triage anchor was not recorded"));
+            }
             if matches!(target, Destination::Channel(_)) {
                 let person = expected.owner.ok_or_else(|| invalid("missing owner"))?;
-                tx.execute(
+                let issued = tx.execute(
                     "INSERT INTO triage_handoffs(incident,operation,owner,issued,due,escalation)
                     VALUES(?1,?2,?3,?4,?5,?6)",
                     params![
@@ -96,6 +106,9 @@ impl WorkspaceDb {
                         brief.escalation.to_string()
                     ],
                 )?;
+                if issued != 1 {
+                    return Err(invalid("triage handoff was not recorded"));
+                }
             }
         }
         tx.commit()?;

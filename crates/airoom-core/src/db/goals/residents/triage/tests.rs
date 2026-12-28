@@ -267,9 +267,52 @@ fn lost_tracker_response_and_owner_reply_are_distinct_and_never_resent() {
         operation: msg,
         object: Uuid::new_v4(),
     };
+    drop(db);
+    let db = host(&dir);
+    // A partial source refresh can lose the proposed owner. The saved
+    // deadline and escalation must not come from the new brief.
+    let mut missing = input(&g, &id, owner);
+    missing.owner = None;
+    let refreshed = [missing];
+    let mut next = brief(&t, a, &refreshed);
+    next.due_ms = 900;
+    let orphan = |now| db.preview_triage(&next, now).unwrap().incidents.remove(0);
+    assert_eq!(orphan(55).action, Action::Escalate(b.escalation));
+    assert_eq!(orphan(55).due_ms, 500);
+    assert!(orphan(55).intent(channel).is_err());
+    let replacement = bind(&db, Role::Engineering).id;
+    let reassigned = [input(&g, &id, replacement)];
+    let changed = brief(&t, a, &reassigned);
+    let conflict = || {
+        db.preview_triage(&changed, 510)
+            .unwrap()
+            .incidents
+            .remove(0)
+    };
+    assert_eq!(conflict().action, Action::Review);
+    assert!(conflict().intent(channel).is_err());
+    let pending = db.preview_triage(&b, 55).unwrap();
+    assert_eq!(pending.incidents[0].action, Action::ReconcileMessage);
+    assert!(pending.incidents[0].intent(channel).is_err());
+    assert_eq!(pending.next_handoff_ms(), Some(500));
+    assert_eq!(
+        db.claim_report_effect(&g, notify.approved, Some(&notify))
+            .unwrap(),
+        Claim::Reconcile(msg)
+    );
+    assert_eq!(preview(&db, 500).action, Action::Escalate(b.escalation));
     assert!(!db.acknowledge_triage(owner, msg, proof.object, 56).unwrap());
     db.reconcile_report_effect(&proof).unwrap();
+    assert!(!db
+        .acknowledge_triage(replacement, msg, proof.object, 57)
+        .unwrap());
+    assert_eq!(orphan(500).action, Action::Escalate(b.escalation));
     assert_eq!(preview(&db, 499).action, Action::AwaitOwner);
+    assert_eq!(
+        db.preview_triage(&b, 499).unwrap().next_handoff_ms(),
+        Some(500)
+    );
+    assert_eq!(db.preview_triage(&b, 500).unwrap().next_handoff_ms(), None);
     assert_eq!(preview(&db, 500).action, Action::Escalate(b.escalation));
     assert!(!db
         .acknowledge_triage(owner, msg, Uuid::new_v4(), 501)
@@ -280,6 +323,11 @@ fn lost_tracker_response_and_owner_reply_are_distinct_and_never_resent() {
     assert!(!db
         .acknowledge_triage(owner, msg, proof.object, 503)
         .unwrap());
+    assert_eq!(
+        orphan(504).action,
+        Action::LateAcknowledgement(b.escalation)
+    );
+    assert_eq!(conflict().action, Action::Review);
     assert_eq!(
         preview(&db, 504).action,
         Action::LateAcknowledgement(b.escalation)
@@ -426,4 +474,177 @@ fn partial_source_recovery_cannot_change_the_incident_anchor() {
         db.preview_triage(&recovered, 900).unwrap().incidents[0].action,
         Action::Acknowledged
     );
+}
+
+fn rejected_insert(table: &str, target: Destination) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = host(&dir);
+    let audience = Uuid::new_v4();
+    let triage = bind(&db, Role::Triage);
+    let owner = bind(&db, Role::Engineering).id;
+    let g = event(audience, "one", 1);
+    let id = observe(&db, &g);
+    let inputs = [input(&g, &id, owner)];
+    let b = brief(&triage, audience, &inputs);
+    let original = db.preview_triage(&b, 10).unwrap().incidents.remove(0);
+    let grant = Grant {
+        approved: original.intent(target).unwrap(),
+        audience,
+    };
+    db.goals_mutex()
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER ignore_delivery BEFORE INSERT ON {table}
+        BEGIN SELECT RAISE(IGNORE); END;"
+        ))
+        .unwrap();
+    assert!(
+        db.claim_triage_action(&b, &original, 20, target, Some(&grant))
+            .is_err(),
+        "issued a claim without saving {table}"
+    );
+    drop(db);
+    let db = host(&dir);
+    let recorded:i64=db.goals_mutex().unwrap().query_row(
+        "SELECT (SELECT COUNT(*) FROM goal_report_effects) + (SELECT COUNT(*) FROM triage_anchors)
+        + (SELECT COUNT(*) FROM triage_handoffs)", [], |r|r.get(0)).unwrap();
+    assert_eq!(recorded, 0);
+    assert_eq!(db.preview_triage(&b, 30).unwrap().incidents[0], original);
+    assert!(matches!(
+        db.claim_triage_action(&b, &original, 31, target, Some(&grant))
+            .unwrap(),
+        Claim::Execute(_)
+    ));
+    assert!(db
+        .claim_triage_action(&b, &original, 32, target, Some(&grant))
+        .is_err());
+}
+
+#[test]
+fn tracker_claim_requires_the_exact_durable_anchor() {
+    rejected_insert("triage_anchors", Destination::Tracker(Uuid::new_v4()));
+}
+
+#[test]
+fn owner_claim_requires_a_recoverable_handoff() {
+    rejected_insert("triage_handoffs", Destination::Channel(Uuid::new_v4()));
+}
+
+#[test]
+fn fake_tracker_only_receives_the_authorized_public_summary_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = host(&dir);
+    let audience = Uuid::new_v4();
+    let t = bind(&db, Role::Triage);
+    let owner = bind(&db, Role::Engineering).id;
+    let g = event(audience, "report", 1);
+    let id = observe(&db, &g);
+    let items = [input(&g, &id, owner)];
+    let b = brief(&t, audience, &items);
+    let initial = db.preview_triage(&b, 10).unwrap().incidents.remove(0);
+    let target = Destination::Tracker(Uuid::new_v4());
+    let grant = Grant {
+        approved: initial.intent(target).unwrap(),
+        audience,
+    };
+    let mut sent = Vec::new();
+    let mut attempt = |destination, permission: Option<&Grant<'_>>| -> Result<Claim> {
+        let claim = db.claim_triage_action(&b, &initial, 11, destination, permission)?;
+        if let Claim::Execute(op) = claim {
+            sent.push((op, initial.approved_text(destination)?));
+        }
+        Ok(claim)
+    };
+    assert_eq!(attempt(target, None).unwrap(), Claim::Denied);
+    assert_eq!(
+        attempt(Destination::Tracker(Uuid::new_v4()), Some(&grant)).unwrap(),
+        Claim::Denied
+    );
+    let wrong = Grant {
+        approved: grant.approved,
+        audience: Uuid::new_v4(),
+    };
+    assert_eq!(attempt(target, Some(&wrong)).unwrap(), Claim::Denied);
+    let Claim::Execute(op) = attempt(target, Some(&grant)).unwrap() else {
+        panic!()
+    };
+    assert!(attempt(target, Some(&grant)).is_err());
+    assert_eq!(
+        sent,
+        vec![(
+            op,
+            "Incident priority P0. Reproduce and verify the affected release.".to_string()
+        )]
+    );
+    assert_eq!(
+        db.preview_triage(&b, 12).unwrap().incidents[0].action,
+        Action::ReconcileTicket
+    );
+}
+
+#[test]
+fn two_handoff_deadlines_survive_restart_and_only_an_owner_reply_retires_the_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = host(&dir);
+    let a = Uuid::new_v4();
+    let t = bind(&db, Role::Triage);
+    let owner = bind(&db, Role::Engineering).id;
+    let (one, two) = (event(a, "first", 1), event(a, "second", 2));
+    let (x, y) = (observe(&db, &one), observe(&db, &two));
+    let mut items = [input(&one, &x, owner), input(&two, &y, owner)];
+    items[1].signature.as_mut().unwrap().version = [7; 32];
+    let mut b = brief(&t, a, &items);
+    let channel = Destination::Channel(Uuid::new_v4());
+    let issue = |b: &Brief<'_>, anchor: &str| {
+        let current = db
+            .preview_triage(b, 10)
+            .unwrap()
+            .incidents
+            .into_iter()
+            .find(|i| i.anchor == anchor)
+            .unwrap();
+        let grant = Grant {
+            approved: current.intent(channel).unwrap(),
+            audience: a,
+        };
+        let Claim::Execute(op) = db
+            .claim_triage_action(b, &current, 10, channel, Some(&grant))
+            .unwrap()
+        else {
+            panic!()
+        };
+        (current, op)
+    };
+    issue(&b, &y);
+    b.due_ms = 300;
+    let (first, op) = issue(&b, &x);
+    drop(db);
+    let db = host(&dir);
+    b.due_ms = 900;
+    let preview = |now| db.preview_triage(&b, now).unwrap();
+    assert_eq!(preview(20).next_handoff_ms(), Some(300));
+    let proof = Evidence {
+        intent: first.intent(channel).unwrap(),
+        operation: op,
+        object: Uuid::new_v4(),
+    };
+    db.reconcile_report_effect(&proof).unwrap();
+    let delivered = preview(21);
+    assert_eq!(delivered.next_handoff_ms(), Some(300));
+    let status = |p: &Preview, anchor: &str| {
+        p.incidents
+            .iter()
+            .find(|i| i.anchor == anchor)
+            .unwrap()
+            .action
+    };
+    assert_eq!(status(&delivered, &x), Action::AwaitOwner);
+    assert_eq!(status(&delivered, &y), Action::ReconcileMessage);
+    assert!(db.acknowledge_triage(owner, op, proof.object, 22).unwrap());
+    let replied = preview(23);
+    assert_eq!(status(&replied, &x), Action::Acknowledged);
+    assert_eq!(replied.next_handoff_ms(), Some(500));
+    let expired = preview(500);
+    assert_eq!(status(&expired, &y), Action::Escalate(b.escalation));
+    assert_eq!(expired.next_handoff_ms(), None);
 }

@@ -18,7 +18,7 @@
   const sha = 'a'.repeat(40);
   const check = { candidate_sha: sha, environment: 'test', verifier_version: '1', digest: 'b'.repeat(64), artifact_ref: 'artifact://test' };
   const mobile = {
-    goal_id: 'mobile', title: 'Mobile', candidate_sha: sha, candidate_confirmed: false,
+    goal_id: 'mobile', title: 'Mobile', revision: 1, version: 1, candidate_sha: sha, candidate_confirmed: false,
     all_verified: false, last_artifact: null, last_artifact_ref: null,
     next_action: { kind: 'run', criteria: [1] },
     checks: [
@@ -49,7 +49,9 @@
       return Promise.resolve(new Response(JSON.stringify({
         reset: true, cursor: {stream:'fixture',seq:1}, authority:'unconfirmed',
         now_ms: 100, can_control:true, events: [],
-        goals: [{ id:'mobile', prompts: [{id:'q',question:'Compact layout?',expires_ms:null}] }],
+        goals: [{ id:'mobile', title:'Mobile', version:1, revision:1, control_version:1,
+          control:'Running', stage:null, spec:null, context:null,
+          prompts: [{id:'q',criterion:0,question:'Compact layout?',expires_ms:null}] }],
       })));
     }
     requests.push([url, options?.method || 'GET']);
@@ -77,9 +79,14 @@
         assert(text().includes(label), 'missing ' + label);
       }
       assert(!text().includes(zh ? '全部验证通过' : 'All verified'), 'incorrect success');
+      button(zh ? '刷新' : 'Refresh').click();
+      await waitFor(() => pending.length);
+      pending.shift()([{ ...mobile, revision: 2, version: 2, title: 'Revised fixture' }]);
+      await waitFor(() => text().includes('Revised fixture'));
+      assert(!text().includes('Compact layout?'), 'stale decision appeared on a newer revision');
       button(zh ? '关闭' : 'Close').click();
       await waitFor(() => !document.querySelector('dialog'));
-      assert(requests.length === before + 2, 'unexpected write or duplicate read');
+      assert(requests.length === before + 3, 'unexpected write or duplicate read');
     }
     assert(requests.every(([url, method]) => method === 'GET' && url === '/api/workspaces/one%20two/goal_progress'), 'unexpected call');
     assert(syncReads.length >= 2 && syncReads[0].after === null, 'missing initial sync');

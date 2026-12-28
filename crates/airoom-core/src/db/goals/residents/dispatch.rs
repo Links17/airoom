@@ -348,6 +348,7 @@ impl WorkspaceDb {
         {
             let mut conn = self.goals_mutex()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            super::ux::writer(&tx, goal, attempt.trace_id())?;
             let owner = store::latest(&tx, job.owner)?;
             owner.mission.validate()?;
             if owner.version != job.binding_version
@@ -497,6 +498,7 @@ impl WorkspaceDb {
         if live != *goal {
             return Err(stale_goal());
         }
+        super::ux::check_patch(&tx, goal, trace, checkout, &sha)?;
         let completion: Option<String> = tx.query_row(
             "SELECT completion_json FROM goal_attempts
              WHERE trace=?1 AND goal_id=?2 AND revision=?3",

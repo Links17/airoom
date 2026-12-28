@@ -84,13 +84,17 @@ pub(in crate::db::goals) fn require_review(
     trace: &str,
     candidate: &str,
 ) -> Result<()> {
-    let strict = strict_review(db, goal)?;
+    let design = crate::db::goals::residents::ux::writer(db, goal, trace)?;
+    let strict = strict_review(db, goal)? || design.is_some_and(|r| r.visible);
     if !strict {
         return Ok(());
     }
     let Some(batch) = ledger::latest(db, &goal.id, goal.revision)? else {
         return invalid("missing strict review");
     };
+    if crate::db::goals::residents::ux::require_visual(db, goal, trace, &batch)?.is_some() {
+        return invalid("unresolved visual mismatch");
+    }
     let Some(result) = saved(db, batch.id())? else {
         return invalid("pending strict review");
     };
@@ -191,9 +195,9 @@ impl WorkspaceDb {
         let result = saved(&tx, b.id())?;
         if let Some(ref r) = result {
             let (id, rev) = b.plan().goal();
-            if critique::read(&tx, b)?.writer != r.writer
-                || load_snapshot(&tx, id, Some(rev))?.version != r.version
-            {
+            let goal = load_snapshot(&tx, id, Some(rev))?;
+            crate::db::goals::residents::ux::require_visual(&tx, &goal, &r.writer, b)?;
+            if critique::read(&tx, b)?.writer != r.writer || goal.version != r.version {
                 return invalid("candidate reconciliation superseded");
             }
         }
@@ -213,6 +217,8 @@ impl WorkspaceDb {
         let review = critique::read(&tx, b)?;
         let (id, rev) = b.plan().goal();
         let mut goal = load_snapshot(&tx, id, Some(rev))?;
+        let mismatch =
+            crate::db::goals::residents::ux::require_visual(&tx, &goal, &review.writer, b)?;
         if let Some(prior) = saved(&tx, b.id())? {
             if goal.version != prior.version || review.writer != prior.writer {
                 return invalid("reconciliation superseded");
@@ -259,7 +265,7 @@ impl WorkspaceDb {
         }
         let mut criteria = Vec::new();
         for (record, observation) in records.into_iter().zip(assessment.findings) {
-            let action = action(
+            let mut action = action(
                 &tx,
                 &goal,
                 &review.writer,
@@ -267,6 +273,10 @@ impl WorkspaceDb {
                 &observation.finding,
                 budget,
             )?;
+            // Never synthesize failed technical evidence from a UX report.
+            if mismatch == Some(record.evidence.criterion) && action == Action::Confirmed {
+                action = Action::Reproduce;
+            }
             criteria.push(Assessment {
                 unit: record.unit,
                 evidence: record.evidence,
@@ -351,5 +361,27 @@ impl WorkspaceDb {
             return invalid("repair is not pinned with this reviewed digest");
         }
         Ok(())
+    }
+}
+
+pub(in crate::db::goals) fn repair_source(
+    db: &Connection,
+    goal: &str,
+    rev: i64,
+    reference: &str,
+) -> Result<Option<String>> {
+    let Some(batch) = ledger::latest(db, goal, rev)? else {
+        return Ok(None);
+    };
+    let Some(result) = saved(db, batch.id())? else {
+        return Ok(None);
+    };
+    if result.criteria.iter().any(|c| {
+        batch.repair_ref(c.evidence.criterion) == reference
+            && matches!(c.action, Action::Repair { remaining: 1.., .. })
+    }) {
+        Ok(Some(result.writer))
+    } else {
+        Ok(None)
     }
 }

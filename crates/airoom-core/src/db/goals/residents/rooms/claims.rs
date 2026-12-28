@@ -359,6 +359,7 @@ impl Access<'_> {
             return Err(denied());
         }
         supervision::accepted(&tx, &run.trace)?;
+        crate::db::goals::verification::reconcile::require_review(&tx, &goal, &run.trace, &head)?;
         if let Some(id) = run.acceptance {
             return Ok(id);
         }

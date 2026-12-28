@@ -126,13 +126,47 @@ impl Record {
     }
 }
 
+// A valid payload for a sibling target is still wrong for this row. Read
+// the selection key and payload in one snapshot, including on tracker retry.
+const SELECT_RECORD: &str =
+    "SELECT id,repository,change_sha,target,goal,revision,record FROM goal_backports";
+
+fn decode(row: &rusqlite::Row<'_>) -> Result<Record> {
+    let record: Record = serde_json::from_str(&row.get::<_, String>("record")?)?;
+    let request = &record.request;
+    if row.get::<_, String>("id")? != request.id.to_string()
+        || row.get::<_, String>("repository")? != request.repository.to_ascii_lowercase()
+        || row.get::<_, String>("change_sha")? != request.merged
+        || row.get::<_, String>("target")? != request.target
+        || row.get::<_, String>("goal")? != record.goal
+        || row.get::<_, i64>("revision")? != record.revision
+    {
+        return Err(invalid("release record does not match its target key"));
+    }
+    let unassigned = matches!(
+        record.stage,
+        Stage::AwaitReceipt | Stage::Requested | Stage::Declined { .. }
+    );
+    if record.assignment.is_none() != unassigned {
+        return Err(invalid("inconsistent release assignment"));
+    }
+    match (&record.stage, &record.acknowledgement) {
+        (Stage::AwaitReceipt, None) => {}
+        (Stage::AwaitReceipt, _) | (_, None) => {
+            return Err(invalid("inconsistent release receipt state"))
+        }
+        (_, Some(ack)) if ack.request != request.id || ack.number == 0 => {
+            return Err(invalid("unexpected request acknowledgement"));
+        }
+        _ => {}
+    }
+    Ok(record)
+}
+
 fn load(db: &Connection, id: Uuid) -> Result<Record> {
-    let json: String = db.query_row(
-        "SELECT record FROM goal_backports WHERE id=?1",
-        [id.to_string()],
-        |r| r.get(0),
-    )?;
-    Ok(serde_json::from_str(&json)?)
+    let mut stmt = db.prepare(&format!("{SELECT_RECORD} WHERE id=?1"))?;
+    let mut rows = stmt.query([id.to_string()])?;
+    decode(rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
 }
 fn save(db: &Connection, r: &Record) -> Result<()> {
     let req = &r.request;
@@ -185,11 +219,15 @@ impl WorkspaceDb {
     }
     pub fn backports(&self, goal: &str, revision: i64) -> Result<Vec<Record>> {
         let db = self.goals_mutex()?;
-        let mut stmt = db.prepare(
-            "SELECT record FROM goal_backports WHERE goal=?1 AND revision=?2 ORDER BY seq",
-        )?;
-        let rows = stmt.query_map(params![goal, revision], |r| r.get::<_, String>(0))?;
-        rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+        let mut stmt = db.prepare(&format!(
+            "{SELECT_RECORD} WHERE goal=?1 AND revision=?2 ORDER BY seq"
+        ))?;
+        let mut rows = stmt.query(params![goal, revision])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            records.push(decode(row)?);
+        }
+        Ok(records)
     }
     /// Commit before the first call. A dropped response, concurrent caller or
     /// restart may only look up the already assigned request.
@@ -236,11 +274,22 @@ impl WorkspaceDb {
             let Some(ResultKind::Integrated { merge_sha }) = origin.result() else {
                 return Err(invalid("no integration"));
             };
-            let existing:Option<String>=tx.query_row("SELECT record FROM goal_backports WHERE repository=?1 AND change_sha=?2 AND target=?3",
-                params![route.repository.to_ascii_lowercase(),merge_sha,target],|r|r.get(0)).optional()?;
-            if let Some(json) = existing {
-                let row: Record = serde_json::from_str(&json)?;
+            let existing = {
+                let mut stmt = tx.prepare(&format!(
+                    "{SELECT_RECORD} WHERE repository=?1 AND change_sha=?2 AND target=?3"
+                ))?;
+                let mut rows = stmt.query(params![
+                    route.repository.to_ascii_lowercase(),
+                    merge_sha,
+                    target
+                ])?;
+                rows.next()?.map(decode).transpose()?
+            };
+            if let Some(row) = existing {
                 authorized(allow, &row.request)?;
+                if origin.pull_number() != Some(row.request.pull) {
+                    return Err(invalid("release request belongs to a different source PR"));
+                }
                 if row.goal != goal || row.revision != revision {
                     return Err(invalid("request belongs to a different goal"));
                 }

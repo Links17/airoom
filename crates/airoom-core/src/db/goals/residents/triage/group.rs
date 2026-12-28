@@ -12,6 +12,8 @@ pub enum Action {
     Acknowledged,
     LateAcknowledgement(Uuid),
     ReconcileTicket,
+    /// Inspect the original channel operation before expecting an owner reply.
+    ReconcileMessage,
     Escalate(Uuid),
 }
 
@@ -130,6 +132,36 @@ pub(super) fn build(db: &Connection, b: &Brief<'_>, now: i64) -> Result<Vec<Inci
     Ok(out)
 }
 
+struct Issued {
+    owner: String,
+    due: i64,
+    acknowledged: Option<i64>,
+    escalation: String,
+    delivered: bool,
+}
+
+impl Issued {
+    fn action(self, owner: Option<Uuid>, now: i64) -> Result<Action> {
+        let escalation = Uuid::parse_str(&self.escalation)
+            .map_err(|_| invalid("invalid escalation reference"))?;
+        // A changed recipient cannot inherit another owner's receipt. Missing
+        // routing data cannot erase a reply or redirect a pending escalation.
+        Ok(if owner.is_some_and(|v| v.to_string() != self.owner) {
+            Action::Review
+        } else if self.acknowledged.is_some_and(|t| t >= self.due) {
+            Action::LateAcknowledgement(escalation)
+        } else if self.acknowledged.is_some() {
+            Action::Acknowledged
+        } else if owner.is_none() || now >= self.due {
+            Action::Escalate(escalation)
+        } else if !self.delivered {
+            Action::ReconcileMessage
+        } else {
+            Action::AwaitOwner
+        })
+    }
+}
+
 impl Group {
     fn finish(mut self, db: &Connection, b: &Brief<'_>, id: String, now: i64) -> Result<Incident> {
         let saved: Option<String> = db
@@ -160,31 +192,30 @@ impl Group {
             .transpose()?
             .and_then(|r| r.candidate);
         let priority = self.assessments.values().map(|a| a.priority).min().unwrap();
-        let handoff: Option<(String, i64, Option<i64>, String)> = db
+        let handoff = db
             .query_row(
-                "SELECT owner,due,acknowledged,escalation FROM triage_handoffs WHERE incident=?1",
-                [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                "SELECT h.owner,h.due,h.acknowledged,h.escalation,
+                 EXISTS(SELECT 1 FROM goal_report_effects e WHERE e.operation=h.operation
+                        AND e.report=?2 AND e.kind='message' AND e.object IS NOT NULL)
+                 FROM triage_handoffs h WHERE h.incident=?1",
+                params![id, anchor],
+                |r| {
+                    Ok(Issued {
+                        owner: r.get(0)?,
+                        due: r.get(1)?,
+                        acknowledged: r.get(2)?,
+                        escalation: r.get(3)?,
+                        delivered: r.get(4)?,
+                    })
+                },
             )
             .optional()?;
         let mut due_ms = b.due_ms;
         let action = if self.review {
             Action::Review
-        } else if let Some((person, due, ack, target)) = handoff {
-            let escalation =
-                Uuid::parse_str(&target).map_err(|_| invalid("invalid escalation reference"))?;
-            due_ms = due;
-            if owner.map(|v| v.to_string()).as_ref() != Some(&person) {
-                Action::Review
-            } else if ack.is_some_and(|t| t >= due) {
-                Action::LateAcknowledgement(escalation)
-            } else if ack.is_some() {
-                Action::Acknowledged
-            } else if now >= due {
-                Action::Escalate(escalation)
-            } else {
-                Action::AwaitOwner
-            }
+        } else if let Some(issued) = handoff {
+            due_ms = issued.due;
+            issued.action(owner, now)?
         } else if self
             .assessments
             .values()

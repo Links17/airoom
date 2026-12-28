@@ -89,6 +89,18 @@ pub struct Preview {
     pub incidents: Vec<Incident>,
 }
 
+impl Preview {
+    /// Earliest unresolved handoff deadline in this snapshot. Rebuild the
+    /// preview on receipt, ownership change, source recovery or timer expiry.
+    pub fn next_handoff_ms(&self) -> Option<i64> {
+        self.incidents
+            .iter()
+            .filter(|i| matches!(i.action, Action::ReconcileMessage | Action::AwaitOwner))
+            .map(|i| i.due_ms)
+            .min()
+    }
+}
+
 impl Brief<'_> {
     fn scope(&self) -> String {
         format!(

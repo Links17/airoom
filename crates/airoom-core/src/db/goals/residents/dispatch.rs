@@ -183,7 +183,8 @@ impl WorkspaceDb {
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
     ) -> Result<Receipt> {
-        let (attempt, _, host) = self.claim_writer(goal, &job, None, policy, None, |_| Ok(()))?;
+        let (attempt, _, host) =
+            self.claim_writer(goal, &job, None, policy, None, None, |_| Ok(()))?;
         self.run_claimed(attempt, job.approved_input, transport, cancel, host)
             .await
     }
@@ -199,7 +200,7 @@ impl WorkspaceDb {
         transport: &'a dyn TextTransport,
         cancel: &'a CancellationToken,
     ) -> impl std::future::Future<Output = Result<RepairOutput>> + Send + 'a {
-        let claim = self.claim_writer(goal, &job, Some(request), policy, None, |_| Ok(()));
+        let claim = self.claim_writer(goal, &job, Some(request), policy, None, None, |_| Ok(()));
         async move {
             let (attempt, grant, host) = claim?;
             let grant = grant.ok_or_else(|| denied("missing repair grant"))?;
@@ -229,7 +230,7 @@ impl WorkspaceDb {
             return Err(denied("retry cancelled"));
         }
         let (attempt, _, host) =
-            self.claim_writer(goal, &job, None, policy, Some(retry), |_| Ok(()))?;
+            self.claim_writer(goal, &job, None, policy, Some(retry), None, |_| Ok(()))?;
         self.run_claimed(attempt, job.approved_input, transport, cancel, host)
             .await
     }
@@ -245,18 +246,20 @@ impl WorkspaceDb {
         retry: Option<supervision::Replacement<'_>>,
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
+        room: Option<(&super::rooms::DispatchGrant<'_>, Uuid)>,
         admit: impl FnOnce(&execution::Attempt) -> Result<()>,
     ) -> Result<Receipt> {
         if cancel.is_cancelled() {
             return Err(denied("scheduled writer cancelled"));
         }
-        let (attempt, _, host) = self.claim_writer(goal, &job, None, policy, retry, |attempt| {
-            admit(attempt)?;
-            if cancel.is_cancelled() {
-                return Err(denied("scheduled writer cancelled during admission"));
-            }
-            Ok(())
-        })?;
+        let (attempt, _, host) =
+            self.claim_writer(goal, &job, None, policy, retry, room, |attempt| {
+                admit(attempt)?;
+                if cancel.is_cancelled() {
+                    return Err(denied("scheduled writer cancelled during admission"));
+                }
+                Ok(())
+            })?;
         self.run_claimed(attempt, job.approved_input, transport, cancel, host)
             .await
     }
@@ -268,6 +271,7 @@ impl WorkspaceDb {
         repair: Option<RepairRequest<'_>>,
         policy: &Policy,
         retry: Option<supervision::Replacement<'_>>,
+        room: Option<(&super::rooms::DispatchGrant<'_>, Uuid)>,
         admit: impl FnOnce(&execution::Attempt) -> Result<()>,
     ) -> Result<(
         execution::Attempt,
@@ -370,6 +374,7 @@ impl WorkspaceDb {
                     owner.memory_revision,attempt.trace_id()])?;
             }
             supervision::register(&tx, goal, attempt.trace_id(), job.approved_input)?;
+            super::rooms::claim(&tx, room, goal, job, attempt.trace_id())?;
             tx.commit()?;
         }
         Ok((attempt, grant, host))
@@ -518,6 +523,7 @@ impl WorkspaceDb {
         if checks.is_empty() || checks.len() != live.spec.criteria.len() {
             return Err(denied("complete independent checks required"));
         }
+        let mut verified_checks = Vec::new();
         let fresh = live
             .checks
             .get(offset..)
@@ -531,6 +537,7 @@ impl WorkspaceDb {
             {
                 return Err(denied("missing or inconsistent independent verification"));
             }
+            verified_checks.push(parsed);
         }
         if review_head(checkout, &live.spec.baseline_commit)? != candidate {
             return Err(denied("verification checkout changed after pin"));
@@ -554,6 +561,7 @@ impl WorkspaceDb {
         if !current {
             return Err(stale_goal());
         }
+        super::rooms::verified(&tx, trace, live.version, &candidate, &verified_checks)?;
         tx.commit()?;
         Ok(())
     }

@@ -11,7 +11,11 @@ pub struct Prompt {
     pub expires_ms: Option<i64>,
 }
 
-pub(super) fn pending(conn: &Connection, goal: &str, revision: i64) -> Result<Vec<Prompt>> {
+pub(in crate::db::goals) fn pending(
+    conn: &Connection,
+    goal: &str,
+    revision: i64,
+) -> Result<Vec<Prompt>> {
     let mut stmt = conn.prepare(
         "SELECT d.criterion, d.question, d.generation, dl.expires_ms
          FROM goal_decisions d

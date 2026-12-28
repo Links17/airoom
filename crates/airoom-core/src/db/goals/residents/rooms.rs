@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod claims;
+pub(crate) use claims::{claim, verified};
+pub use claims::{DispatchGrant, Phase, Progress, Run};
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +31,20 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
         detached INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY(goal,revision) REFERENCES goal_revisions(goal_id,revision)
     );
+    CREATE TABLE IF NOT EXISTS goal_room_runs(
+        seq INTEGER PRIMARY KEY,
+        source TEXT NOT NULL REFERENCES goal_room_intake(source),
+        ticket TEXT NOT NULL UNIQUE,
+        trace TEXT NOT NULL UNIQUE REFERENCES goal_dispatches(trace),
+        predecessor TEXT UNIQUE REFERENCES goal_room_runs(trace),
+        verified_version INTEGER, candidate TEXT, evidence TEXT, accepted_event TEXT
+    );
+    CREATE TABLE IF NOT EXISTS goal_room_notices(
+        trace TEXT NOT NULL REFERENCES goal_room_runs(trace),phase TEXT NOT NULL,
+        message TEXT NOT NULL UNIQUE,PRIMARY KEY(trace,phase)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS room_first_writer ON goal_room_runs(source)
+        WHERE predecessor IS NULL;
     CREATE TRIGGER IF NOT EXISTS invalidate_room_questions AFTER DELETE ON goal_rooms
     BEGIN
         UPDATE goal_room_intake SET detached=1 WHERE room=OLD.room_id AND goal=OLD.goal_id;
@@ -108,6 +125,9 @@ fn acknowledge(
         ),
         None => "Which resident should own this request?".to_string(),
     };
+    reply(tx, room, source, ack, &content)
+}
+fn reply(tx: &Connection, room: &str, source: &str, ack: &str, content: &str) -> Result<()> {
     let created_at = chrono::Utc::now().to_rfc3339();
     tx.execute(
         "INSERT INTO messages (id, room_id, sender_kind, sender_id, sender_name, content, tool_calls_json, attachments_json, reply_to_id, created_at) VALUES (?1, ?2, 'system', NULL, 'Goals', ?3, '[]', '[]', ?4, ?5)",

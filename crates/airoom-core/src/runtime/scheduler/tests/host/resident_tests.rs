@@ -253,3 +253,387 @@ async fn replacement_consumes_a_fresh_slot_without_dropping_shared_resource_lock
     let downstream = s.reserve(&[a.route()]).unwrap().unwrap();
     assert_eq!(downstream.job.unit.id, "u4");
 }
+
+use crate::models::{CreateRoomInput, Message, RoutingMode, SenderKind};
+
+fn setup_room(a: &mut Project) -> String {
+    let room = a
+        .host
+        .create_room(CreateRoomInput {
+            name: "Test".into(),
+            topic: String::new(),
+            member_ids: vec![],
+            routing_mode: RoutingMode::MentionsOnly,
+            max_auto_turns: None,
+            create_worktree: false,
+            worktree_branch: None,
+        })
+        .unwrap();
+
+    a.goal = a
+        .host
+        .set_goal_room(&a.goal.id, a.goal.version, &room.id, true)
+        .unwrap();
+
+    a.host
+        .insert_message(&Message {
+            id: "source".into(),
+            room_id: room.id.clone(),
+            sender_kind: SenderKind::User,
+            sender_id: None,
+            sender_name: "User".into(),
+            content: "synthetic".into(),
+            tool_calls: vec![],
+            attachments: vec![],
+            reply_to_id: None,
+            created_at: "2026-01-01T01:00:00Z".into(),
+        })
+        .unwrap();
+
+    room.id
+}
+
+use crate::db::goals::{
+    reports::{import_report, Expected},
+    residents::{
+        rooms::{Access, DispatchGrant, Phase as RoomPhase},
+        Verification,
+    },
+    supervision::Decision,
+};
+
+fn access<'a>(a: &'a Project, room: &'a str, ids: &'a [Uuid]) -> Access<'a> {
+    Access {
+        workspace: &a.host,
+        room,
+        actor: None,
+        member: true,
+        can_request: true,
+        roster: ids,
+    }
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+#[tokio::test]
+async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens() {
+    use sha2::{Digest, Sha256};
+    let (dir, rt) = setup();
+    let repo = dir.path().join("review");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "baseline"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let mut a = Project::with_baseline(&rt, dir.path(), "a", base);
+    let room = setup_room(&mut a);
+    let binding = resident(&a.host);
+    let ids = [binding.id];
+    let ar = access(&a, &room, &ids);
+    let r = ar.receive("source", &a.goal.id, 1, &ids, 10).unwrap();
+    let grant = DispatchGrant {
+        access: &ar,
+        source: "source",
+        acknowledgement: r.acknowledgement.unwrap(),
+        can_dispatch: true,
+        can_retry: false,
+    };
+    let mut s = rt.goal_scheduler(budget()).unwrap();
+    a.add(&mut s, &jobs(2, Role::Worker));
+    let p = s.reserve(&[a.route()]).unwrap().unwrap();
+    let policy = policy(&a, "p");
+    let worker = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    let mut run =
+        Box::pin(s.dispatch_room(&p, &grant, task(&a, &binding, &policy), &worker, &cancel));
+    assert!(futures::poll!(&mut run).is_pending());
+    let read = || ar.progress(&a.goal.id, "source", i64::MAX).unwrap();
+    let active = read();
+    assert_eq!(active.runs.len(), 1);
+    assert_eq!(active.runs[0].ticket, p.id);
+    assert_eq!(active.runs[0].phase, RoomPhase::Running);
+    assert!(!active.runs[0].ack_overdue);
+    assert_eq!(active, read());
+    assert!(ar
+        .publish_transition(&a.goal.id, "source", true, 12)
+        .unwrap()
+        .is_none());
+    worker.0.notify_one();
+    let result = run.await.unwrap();
+    let trace = result.attempt().trace_id();
+    assert_eq!(active.runs[0].trace, trace);
+    assert!(read().runs[0].owner_delivery_overdue);
+    assert_eq!(read().runs[0].phase, RoomPhase::ResultRecorded);
+    assert!(read().runs[0].model_confirmed);
+    // A new read handle must recover the result even if the notification was lost.
+    let db = rt
+        .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap();
+    let reader = WorkspaceDb::goal_host_connection(db);
+    let remote = Access {
+        workspace: &reader,
+        can_request: false,
+        ..ar
+    };
+    let reconnect = || remote.progress(&a.goal.id, "source", i64::MAX).unwrap();
+    assert_eq!(reconnect(), read());
+    assert!(ar
+        .publish_transition(&a.goal.id, "source", true, 12)
+        .unwrap()
+        .is_some());
+    assert!(ar
+        .publish_transition(&a.goal.id, "source", true, 13)
+        .unwrap()
+        .is_none());
+    let second = s.reserve(&[a.route()]).unwrap().unwrap();
+    assert!(s
+        .dispatch_room(
+            &second,
+            &grant,
+            task(&a, &binding, &policy),
+            &worker,
+            &cancel
+        )
+        .await
+        .is_err());
+    assert!(s.attempt_trace(second.id).unwrap().is_none());
+    assert_eq!(worker.1.load(Ordering::SeqCst), 1);
+    s.settle(&a.host, &second, clean(), Outcome::Aborted)
+        .unwrap();
+    s.settle(&a.host, &p, clean(), complete()).unwrap();
+    a.host.confirm_owner_delivery(trace, binding.id).unwrap();
+    assert_eq!(reconnect().runs[0].phase, RoomPhase::Delivered);
+    a.host
+        .decide_worker_output(trace, binding.id, Decision::Accepted)
+        .unwrap();
+    assert_eq!(read().runs[0].phase, RoomPhase::OutputAccepted);
+    git(&repo, &["commit", "--allow-empty", "-qm", "candidate"]);
+    let sha = a
+        .host
+        .pin_resident_candidate(&a.goal, trace, &repo)
+        .unwrap();
+    let event = active.runs[0].event;
+    assert!(ar
+        .accept_verified("source", event, a.goal.version, &repo, true, 15)
+        .is_err());
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "schema_version":1,"criterion":0,"candidate_sha":sha,
+        "environment":"fixture","verifier_version":"v1","executed":1,"passed":1,"failed":0
+    }))
+    .unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let artifact = format!("artifact://sha256/{digest}");
+    let pin = Expected {
+        criterion: 0,
+        candidate_sha: &sha,
+        environment: "fixture",
+        verifier_version: "v1",
+        digest: &digest,
+        artifact_ref: &artifact,
+    };
+    let passed = import_report(&pin, &bytes).unwrap();
+    let fresh = a
+        .host
+        .record_goal_check(&a.goal.id, a.goal.version, 1, passed)
+        .unwrap();
+    a.host
+        .review_resident_bug(
+            &fresh,
+            trace,
+            &repo,
+            &[Verification {
+                pin,
+                artifact: &bytes,
+            }],
+        )
+        .unwrap();
+    assert_eq!(reconnect().runs[0].phase, RoomPhase::Verified);
+    assert_eq!(reconnect().runs[0].evidence[0].artifact_ref, artifact);
+    assert!(ar
+        .accept_verified("source", event, fresh.version, &repo, false, 15)
+        .is_err());
+    assert!(ar
+        .accept_verified("source", event, a.goal.version, &repo, true, 15)
+        .is_err());
+    std::fs::write(repo.join("dirty"), "x").unwrap();
+    assert!(ar
+        .accept_verified("source", event, fresh.version, &repo, true, 15)
+        .is_err());
+    std::fs::remove_file(repo.join("dirty")).unwrap();
+    let id = ar
+        .accept_verified("source", event, fresh.version, &repo, true, 15)
+        .unwrap();
+    assert_eq!(
+        ar.accept_verified("source", event, fresh.version, &repo, true, 16)
+            .unwrap(),
+        id
+    );
+    assert_eq!(reconnect().runs[0].phase, RoomPhase::Accepted);
+    assert_eq!(reconnect().runs[0].acceptance, Some(id));
+    assert_eq!(reconnect(), read());
+    let mut failed = fresh.checks[0].clone();
+    failed.outcome = crate::db::goals::Outcome::Failed;
+    failed.digest = "f".repeat(64);
+    a.host
+        .record_goal_check(&fresh.id, fresh.version, 1, failed)
+        .unwrap();
+    assert_ne!(reconnect().runs[0].phase, RoomPhase::Accepted);
+    assert!(ar
+        .accept_verified("source", event, fresh.version, &repo, true, 17)
+        .is_err());
+}
+
+#[tokio::test]
+async fn room_claim_and_dispatch_roll_back_together_and_reject_replayed_grants() {
+    let (dir, rt) = setup();
+    let mut a = Project::open(&rt, dir.path(), "a");
+    let room = setup_room(&mut a);
+    let binding = resident(&a.host);
+    let ids = [binding.id];
+    let ar = access(&a, &room, &ids);
+    let r = ar.receive("source", &a.goal.id, 1, &ids, 10).unwrap();
+    let mut grant = DispatchGrant {
+        access: &ar,
+        source: "source",
+        acknowledgement: r.acknowledgement.unwrap(),
+        can_dispatch: false,
+        can_retry: false,
+    };
+    let mut s = rt.goal_scheduler(budget()).unwrap();
+    a.add(&mut s, &jobs(2, Role::Worker));
+    let p = s.reserve(&[a.route()]).unwrap().unwrap();
+    let policy = policy(&a, "p");
+    let worker = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    assert!(s
+        .dispatch_room(&p, &grant, task(&a, &binding, &policy), &worker, &cancel)
+        .await
+        .is_err());
+    grant.can_dispatch = true;
+    let mut altered = task(&a, &binding, &policy);
+    altered.job.approved_input = "different";
+    assert!(s
+        .dispatch_room(&p, &grant, altered, &worker, &cancel)
+        .await
+        .is_err());
+    assert_eq!(s.attempt_trace(p.id).unwrap(), None);
+    let db = rt
+        .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap();
+    db.execute_batch("CREATE TRIGGER reject_link BEFORE INSERT ON goal_room_runs BEGIN SELECT RAISE(ABORT,'lost link'); END;").unwrap();
+    assert!(s
+        .dispatch_room(&p, &grant, task(&a, &binding, &policy), &worker, &cancel)
+        .await
+        .is_err());
+    assert!(s.attempt_trace(p.id).unwrap().is_some());
+    assert!(a.host.goal_attempts(&a.goal.id, 1).unwrap().is_empty());
+    assert!(a.host.pending_dispatches().unwrap().is_empty());
+    assert!(ar
+        .progress(&a.goal.id, "source", 15)
+        .unwrap()
+        .runs
+        .is_empty());
+    assert_eq!(worker.1.load(Ordering::SeqCst), 0);
+    db.execute_batch("DROP TRIGGER reject_link").unwrap();
+    s.observe(&a.host, &p, Phase::Unconfirmed).unwrap();
+    s.settle(&a.host, &p, clean(), Outcome::Aborted).unwrap();
+    let next = s.reserve(&[a.route()]).unwrap().unwrap();
+    let unlinked = a
+        .host
+        .set_goal_room(&a.goal.id, a.goal.version, &room, false)
+        .unwrap();
+    a.host
+        .set_goal_room(&a.goal.id, unlinked.version, &room, true)
+        .unwrap();
+    assert!(s
+        .dispatch_room(&next, &grant, task(&a, &binding, &policy), &worker, &cancel)
+        .await
+        .is_err());
+    assert!(s.attempt_trace(next.id).unwrap().is_none());
+    assert_eq!(worker.1.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn room_retry_needs_fresh_permission_and_keeps_both_event_ids() {
+    use crate::db::goals::supervision::{Observation as WorkerState, Replacement};
+    let (dir, rt) = setup();
+    let mut a = Project::open(&rt, dir.path(), "a");
+    let room = setup_room(&mut a);
+    let binding = resident(&a.host);
+    let ids = [binding.id];
+    let ar = access(&a, &room, &ids);
+    let r = ar.receive("source", &a.goal.id, 1, &ids, 10).unwrap();
+    let mut grant = DispatchGrant {
+        access: &ar,
+        source: "source",
+        acknowledgement: r.acknowledgement.unwrap(),
+        can_dispatch: true,
+        can_retry: false,
+    };
+    let mut s = rt.goal_scheduler(budget()).unwrap();
+    let mut plan = jobs(2, Role::Worker);
+    plan[1].role = Role::Retry;
+    a.add(&mut s, &plan);
+    let p = s.reserve(&[a.route()]).unwrap().unwrap();
+    let policy = policy(&a, "p");
+    let worker = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    let mut run =
+        Box::pin(s.dispatch_room(&p, &grant, task(&a, &binding, &policy), &worker, &cancel));
+    assert!(futures::poll!(&mut run).is_pending());
+    drop(run);
+    let trace = s.attempt_trace(p.id).unwrap().unwrap();
+    let watch = a.host.watch_dispatch(&trace).unwrap();
+    let proof = "a".repeat(64);
+    let replacement = || {
+        let mut t = task(&a, &binding, &policy);
+        t.job.now_ms = watch.next_ms.unwrap() + 1;
+        t.retry = Some(Replacement {
+            watch: &watch,
+            observation: WorkerState::Stopped(watch.key),
+            proof: &proof,
+        });
+        t
+    };
+    s.observe(&a.host, &p, Phase::Unconfirmed).unwrap();
+    s.settle(&a.host, &p, clean(), Outcome::Aborted).unwrap();
+    let next = s.reserve(&[a.route()]).unwrap().unwrap();
+    assert!(s
+        .dispatch_room(&next, &grant, replacement(), &worker, &cancel)
+        .await
+        .is_err());
+    assert!(s.attempt_trace(next.id).unwrap().is_none());
+    grant.can_retry = true;
+    worker.0.notify_one();
+    s.dispatch_room(&next, &grant, replacement(), &worker, &cancel)
+        .await
+        .unwrap();
+    let progress = ar.progress(&a.goal.id, "source", i64::MAX).unwrap();
+    assert_eq!(progress.runs.len(), 2);
+    assert_eq!(progress.runs[0].trace, trace);
+    assert!(!progress.runs[0].active_writer);
+    assert!(!progress.runs[0].ack_overdue);
+    assert!(progress.runs[1].active_writer);
+    assert_ne!(progress.runs[0].event, progress.runs[1].event);
+    assert_eq!(progress.runs[1].ticket, next.id);
+    assert_eq!(progress.runs[1].phase, RoomPhase::ResultRecorded);
+}

@@ -16,6 +16,7 @@ pub use repair::RepairTask;
 mod resident;
 pub use resident::ResidentTask;
 mod resources;
+pub mod simulations;
 pub mod wake;
 
 #[cfg(test)]
@@ -455,6 +456,7 @@ impl Scheduler<'_> {
         ledger::authorize(&tx, p, owner, phase)?;
         launch::check_exit(p.id)?;
         checkout::require_released(&tx, p)?;
+        simulations::validate_settlement(&tx, p, &outcome)?;
         verifier::validate_result(host, p, &outcome)?;
         critique::validate_result(host, p, &outcome)?;
         repair::validate_result(&tx, host, p, &outcome)?;

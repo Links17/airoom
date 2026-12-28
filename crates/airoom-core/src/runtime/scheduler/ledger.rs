@@ -7,6 +7,8 @@ pub(super) fn init(db: &mut Connection, budget: &Budget) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS admission_config(
            singleton INTEGER PRIMARY KEY CHECK(singleton=1), budget TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS admission_simulations(
+           ticket TEXT NOT NULL PRIMARY KEY, record TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS admission_units(
            seq INTEGER PRIMARY KEY, workspace TEXT NOT NULL, goal TEXT NOT NULL,
            revision INTEGER NOT NULL, unit TEXT NOT NULL, job TEXT NOT NULL, state TEXT NOT NULL,

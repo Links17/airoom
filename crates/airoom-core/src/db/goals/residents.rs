@@ -1,5 +1,7 @@
 //! Opt-in definitions and workspace-local history. Mission fields and memory
 //! are data. Only the trusted host can authenticate an editor or grant a run.
+pub mod ux;
+
 mod dispatch;
 mod mission;
 pub mod rooms;
@@ -16,6 +18,7 @@ use uuid::Uuid;
 
 pub(super) fn migrate(conn: &rusqlite::Connection) -> crate::error::Result<()> {
     store::migrate(conn)?;
+    ux::migrate(conn)?;
     dispatch::migrate(conn)?;
     rooms::migrate(conn)
 }

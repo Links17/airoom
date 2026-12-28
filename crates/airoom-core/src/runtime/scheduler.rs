@@ -342,6 +342,9 @@ impl Scheduler<'_> {
             let Some(&(host, stamp)) = live.get(j.workspace.as_str()) else {
                 continue;
             };
+            if j.unit.role != Role::Verify && !host.design_ready(&j.goal, j.revision, &j.unit.id)? {
+                continue;
+            }
             if !j
                 .unit
                 .dependencies
@@ -495,5 +498,33 @@ impl Scheduler<'_> {
         ledger::save(&tx, &p.job, &state)?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+impl Scheduler<'_> {
+    /// Register before submitting the affected implementation unit.
+    pub fn review_design(
+        &mut self,
+        workspace: &str,
+        host: &WorkspaceDb,
+        goal: &GoalSnapshot,
+        policy: crate::db::goals::residents::ux::Policy<'_>,
+        expected: u64,
+        comparison: Option<&crate::db::goals::residents::ux::Comparison<'_>>,
+    ) -> Result<crate::db::goals::residents::ux::Review> {
+        check_host(self.runtime, workspace, host)?;
+        let guard = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if ledger::entries(&guard)?.iter().any(|e| {
+            e.job.workspace == workspace
+                && e.job.goal == goal.id
+                && e.job.revision == goal.revision
+                && e.job.unit.id == policy.unit
+                && e.state != State::Queued
+        }) {
+            return Err(invalid("settle the reserved unit before reclassification"));
+        }
+        host.register_design(goal, policy, expected, comparison)
     }
 }

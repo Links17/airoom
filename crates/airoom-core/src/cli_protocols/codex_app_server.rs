@@ -9,6 +9,13 @@ use crate::models::{PromptOption, TokenUsage, ToolCallRecord};
 use crate::tools;
 use serde_json::{json, Value};
 
+pub(crate) fn agent_message_delta(params: &Value) -> Option<&str> {
+    params
+        .get("delta")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
 pub(crate) async fn start_server(
     raw_bin: &str,
     custom_tokens: &[String],
@@ -442,11 +449,9 @@ pub(crate) async fn run_turn(ctx: CliTurnContext<'_>) -> Result<CliTurnResult> {
         // ServerNotification
         match method {
             "item/agentMessage/delta" => {
-                if let Some(delta) = params.get("delta").and_then(Value::as_str) {
-                    if !delta.is_empty() {
-                        full_content.push_str(delta);
-                        let _ = ctx.event_tx.send(CliEvent::Text(delta.to_string())).await;
-                    }
+                if let Some(delta) = agent_message_delta(&params) {
+                    full_content.push_str(delta);
+                    let _ = ctx.event_tx.send(CliEvent::Text(delta.to_string())).await;
                 }
             }
             "item/reasoning/delta" | "item/reasoning/summaryTextDelta" => {

@@ -2,6 +2,7 @@
 //! are data. Only the trusted host can authenticate an editor or grant a run.
 mod dispatch;
 mod mission;
+pub mod quality;
 pub mod rooms;
 mod store;
 pub mod triage;
@@ -21,6 +22,7 @@ pub(super) fn migrate(conn: &rusqlite::Connection) -> crate::error::Result<()> {
     store::migrate(conn)?;
     dispatch::migrate(conn)?;
     rooms::migrate(conn)?;
+    quality::migrate(conn)?;
     triage::migrate(conn)
 }
 

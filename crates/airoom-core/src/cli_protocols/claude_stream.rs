@@ -7,6 +7,14 @@ use crate::error::{AiRoomError, Result};
 use crate::models::{PromptOption, TokenUsage, ToolCallRecord};
 use serde_json::{json, Value};
 
+pub(crate) fn assistant_text(arr: &[Value]) -> String {
+    arr.iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
 pub fn build_claude_stream_args(
     provider: &crate::models::ProviderConfig,
     model: &str,
@@ -181,12 +189,7 @@ pub(crate) async fn run_turn(ctx: CliTurnContext<'_>) -> Result<CliTurnResult> {
             "assistant" => {
                 if let Some(arr) = msg.pointer("/message/content").and_then(Value::as_array) {
                     if streamed_text.is_empty() {
-                        let txt = arr
-                            .iter()
-                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                            .filter_map(|b| b.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("");
+                        let txt = assistant_text(arr);
                         if !txt.is_empty() {
                             streamed_text.push_str(&txt);
                             let _ = ctx.event_tx.send(CliEvent::Text(txt)).await;

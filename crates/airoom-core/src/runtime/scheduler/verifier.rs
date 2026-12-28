@@ -135,6 +135,11 @@ impl Scheduler<'_> {
             || definition.is_empty()
             || digest(definition) != check.definition_digest
             || check.criterion != criterion
+            || (check.risk == crate::db::goals::verification::Risk::Hardware
+                && !job
+                    .unit
+                    .exclusive
+                    .contains(&Resource::Device(check.environment.clone())))
         {
             return Err(invalid(
                 "verification route, pins or trusted definition changed",
@@ -204,4 +209,33 @@ pub(super) fn validate_result(host: &WorkspaceDb, p: &Permit, outcome: &Outcome)
         return Err(invalid("check failed or its evidence is stale"));
     }
     Ok(())
+}
+
+use crate::db::goals::residents::quality::Track;
+impl Scheduler<'_> {
+    /// Project only results from the host's shared verification slots, after
+    /// checkout cleanup. Missing environments remain explicitly unverified.
+    pub fn record_quality(
+        &self,
+        workspace: &str,
+        host: &WorkspaceDb,
+        expected: &Track,
+        batch: &Batch,
+        checkout: &Path,
+        now_ms: i64,
+    ) -> Result<Track> {
+        check_host(self.runtime, workspace, host)?;
+        let (goal, rev) = batch.plan().goal();
+        if !host.scheduler_ready(goal, rev)? {
+            return Err(invalid("inactive inspection goal"));
+        }
+        batch
+            .plan()
+            .check_checkout(&host.goal_snapshot(goal, None)?, checkout)?;
+        let guard = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let (finished, aborted) = self.settled_checks(workspace, batch.plan())?;
+        let result = host.credit_quality(expected, batch, &finished, &aborted, now_ms)?;
+        guard.commit()?;
+        Ok(result)
+    }
 }

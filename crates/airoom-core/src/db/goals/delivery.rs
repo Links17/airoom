@@ -1,28 +1,36 @@
-//! Local, read-only delivery preview. No command execution, provider calls or
-//! permission grants. A host must revalidate before journaling any operation.
+//! Local eligibility and a receipt-backed delivery adapter boundary.
+//! The host supplies current platform facts. No implicit network client.
+mod drive;
+mod journal;
 use super::{
     supervision,
     verification::{reconcile, Batch},
     WorkspaceDb,
 };
 use crate::error::{AiRoomError, Result};
+pub use drive::{Finding, GitHub, Progress};
+pub(super) use journal::migrate;
+pub use journal::{Feedback, FeedbackRoute, Operation, Pin, Receipt, Recorded, ResultKind};
+use rusqlite::TransactionBehavior;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
+use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum Action {
     Publish,
     Open,
     RequestReview,
     Merge,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MergeMethod {
     Merge,
     Squash,
     Rebase,
     Queue,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     pub repository: String,
     pub target: String,
@@ -34,6 +42,7 @@ pub struct Route {
 }
 
 /// Supplied from the authenticated workspace separately from the observation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Policy {
     pub route: Route,
     pub reviewer: String,
@@ -41,7 +50,7 @@ pub struct Policy {
     pub required: BTreeSet<String>,
     pub method: MergeMethod,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Review {
     NotRequested,
     Unavailable,
@@ -49,7 +58,7 @@ pub enum Review {
     ChangesRequested,
     Approved { reviewer: String, head: String },
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Integration {
     pub head: String,
     pub base: String,
@@ -59,6 +68,7 @@ pub struct Integration {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Remote {
     Unavailable,
+    Draft,
     NoBranch,
     NoPull,
     Pull {
@@ -104,27 +114,29 @@ fn key(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
 }
+fn valid_policy(p: &Policy) -> bool {
+    let r = &p.route;
+    valid_sha(&r.base)
+        && valid_sha(&r.head)
+        && r.base.len() == r.head.len()
+        && r.base != r.head
+        && r.policy_version > 0
+        && key(&r.risk)
+        && key(&r.repository)
+        && r.repository.split('/').count() == 2
+        && key(&r.source)
+        && r.source.starts_with("goals/")
+        && key(&r.target)
+        && r.target != r.source
+        && key(&p.reviewer)
+}
 fn assess(boundary: &str, p: &Policy, o: &Observation) -> Preview {
     use Preview::*;
     if !matches!(boundary, "github-pr" | "github-merge") {
         return LocalOnly;
     }
     let r = &p.route;
-    if &o.route != r
-        || !valid_sha(&r.base)
-        || !valid_sha(&r.head)
-        || r.base.len() != r.head.len()
-        || r.base == r.head
-        || r.policy_version == 0
-        || !key(&r.risk)
-        || !key(&r.repository)
-        || r.repository.split('/').count() != 2
-        || !key(&r.source)
-        || !r.source.starts_with("goals/")
-        || !key(&r.target)
-        || r.target == r.source
-        || !key(&p.reviewer)
-    {
+    if &o.route != r || !valid_policy(p) {
         return Blocked("route or candidate changed");
     }
     let propose = |action| {
@@ -139,6 +151,7 @@ fn assess(boundary: &str, p: &Policy, o: &Observation) -> Preview {
     };
     match &o.remote {
         Remote::Unavailable => Blocked("platform unavailable"),
+        Remote::Draft => Blocked("pull request is not ready for review"),
         Remote::NoBranch => propose(Action::Publish),
         Remote::NoPull => propose(Action::Open),
         Remote::Pull {
@@ -209,27 +222,47 @@ impl WorkspaceDb {
         policy: &Policy,
         observed: &Observation,
     ) -> Result<Preview> {
+        match self.with_candidate(b, checkout, policy, |_, g, _| {
+            Ok(assess(&g.spec.delivery_boundary, policy, observed))
+        })? {
+            Ok(v) | Err(v) => Ok(v),
+        }
+    }
+
+    /// Claim against precisely the evidence that was checked. Never hold a
+    /// SQLite lock while waiting for a provider.
+    fn with_candidate<T>(
+        &self,
+        b: &Batch,
+        checkout: &Path,
+        policy: &Policy,
+        f: impl FnOnce(
+            &rusqlite::Connection,
+            &super::GoalSnapshot,
+            &reconcile::Reconciliation,
+        ) -> Result<T>,
+    ) -> Result<std::result::Result<T, Preview>> {
         let (id, revision) = b.plan().goal();
         let goal = self.goal_snapshot(id, None)?;
         let boundary = &goal.spec.delivery_boundary;
         if !matches!(boundary.as_str(), "github-pr" | "github-merge") {
-            return Ok(Preview::LocalOnly);
+            return Ok(Err(Preview::LocalOnly));
         }
         if revision != goal.revision
             || policy.route.head != b.plan().candidate().sha
             || policy.route.base != goal.spec.baseline_commit
         {
-            return Ok(Preview::Blocked("wrong local revision or candidate"));
+            return Ok(Err(Preview::Blocked("wrong local revision or candidate")));
         }
         b.plan().check_checkout(&goal, checkout)?;
         let Some(report) = self.candidate_reconciliation(b)? else {
-            return Ok(Preview::Blocked("local review incomplete"));
+            return Ok(Err(Preview::Blocked("local review incomplete")));
         };
         if !report.ready_for_review() {
-            return Ok(Preview::Blocked("local checks unresolved"));
+            return Ok(Err(Preview::Blocked("local checks unresolved")));
         }
         let mut db = self.goals_mutex()?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         super::verification::ledger::require(&tx, b)?;
         if super::load_snapshot(&tx, id, None)? != goal {
             return Err(AiRoomError::InvalidInput("local decision changed".into()));
@@ -237,7 +270,7 @@ impl WorkspaceDb {
         supervision::accepted(&tx, &report.writer)?;
         reconcile::require_review(&tx, &goal, &report.writer, &policy.route.head)?;
         if super::recovery::unresolved(&tx, id)?.is_some() {
-            return Ok(Preview::Blocked("reconcile pending actions"));
+            return Ok(Err(Preview::Blocked("reconcile pending actions")));
         }
         let held: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM goal_room_runs r LEFT JOIN goal_room_intake i ON i.source=r.source
@@ -247,9 +280,11 @@ impl WorkspaceDb {
             |row| row.get(0),
         )?;
         if held {
-            return Ok(Preview::Blocked("room acceptance pending"));
+            return Ok(Err(Preview::Blocked("room acceptance pending")));
         }
-        Ok(assess(boundary, policy, observed))
+        let result = f(&tx, &goal, &report)?;
+        tx.commit()?;
+        Ok(Ok(result))
     }
 }
 #[cfg(test)]

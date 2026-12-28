@@ -103,6 +103,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     supervision::migrate(conn)?;
     authority::migrate(conn)?;
     verification::migrate(conn)?;
+    delivery::migrate(conn)?;
     commands::migrate(conn)
 }
 

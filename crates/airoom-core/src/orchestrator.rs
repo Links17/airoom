@@ -1401,16 +1401,28 @@ impl RoomOrchestrator {
                             status: ApprovalStatus::Pending,
                             created_at: Utc::now().to_rfc3339(),
                         };
-                        let _ = db_clone.insert_approval(&req);
-                        pending_map.insert(approval_id, ireq.reply);
-                        let _ = ev_tx.send(RuntimeEvent::ApprovalRequested { approval: req });
-                        let _ = ev_tx.send(RuntimeEvent::AgentStatusChanged {
-                            workspace_id: ws_id.clone(),
-                            trace_id: live_trace.id.clone(),
-                            agent_id: agent_clone.id.clone(),
-                            status: "waiting_approval".to_string(),
-                            room_id: Some(rm_id.clone()),
-                        });
+                        if db_clone.insert_approval(&req).is_err() {
+                            // Never advertise an interaction that cannot be resolved.
+                            let _ = ev_tx.send(RuntimeEvent::Error {
+                                workspace_id: Some(ws_id.clone()),
+                                room_id: Some(rm_id.clone()),
+                                message: "Could not save the approval request. Request denied.".into(),
+                            });
+                            let _ = ireq.reply.send(InteractionDecision {
+                                approved: false,
+                                selected_option: None,
+                            });
+                        } else {
+                            pending_map.insert(approval_id, ireq.reply);
+                            let _ = ev_tx.send(RuntimeEvent::ApprovalRequested { approval: req });
+                            let _ = ev_tx.send(RuntimeEvent::AgentStatusChanged {
+                                workspace_id: ws_id.clone(),
+                                trace_id: live_trace.id.clone(),
+                                agent_id: agent_clone.id.clone(),
+                                status: "waiting_approval".to_string(),
+                                room_id: Some(rm_id.clone()),
+                            });
+                        }
                     }
                 }
                 if created && live_trace.message_id.is_none() {

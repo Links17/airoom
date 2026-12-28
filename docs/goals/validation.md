@@ -25,6 +25,21 @@ cargo +1.98.0 test --locked --offline -j3 -p airoom-server --test ssh -- --test-
 
 For browser fixtures, serve the UI with its local Vite dev server on loopback. Open `/tests/goalProgress.html` and `/tests/goalTransports.html?mode=web`. Repeat the transport test with `mode=desktop` and `mode=ssh`. The pages use synthetic state. Each should show `PASS`. The private-service Rust tests separately exercise real local service restarts.
 
+## Chat and approval compatibility
+
+On Unix, the Goals suite uses a temporary workspace and a local Python 3 script that emits synthetic streaming replies. Two ordinary rooms have active turns while the test reads goal progress and a pending decision. Replacing and cancelling one turn leaves the other trace running. The dialog fixture separately closes a pending read and delivers the old result after reopening. These are separate runtime and browser tests.
+
+Only a saved, pending tool request can receive a decision. The first saved answer is final. A second answer returns an error. If the initial request cannot be saved, the CLI receives a denial and the room reports the error. If saving an answer fails, the pending request can still be answered. The fixture uses a fictitious tool and never runs it.
+
+Run the focused tests with Python 3 on the path. The two protocol cases exercise successful responses using local scripts.
+
+```sh
+cargo test --locked --offline -p airoom-core --test goals -- room_isolation
+cargo test --locked --offline -p airoom-core --test core_tests -- --exact --test-threads=1 \
+  bidirectional_codex_app_server_streams_and_handles_choice_and_approval \
+  bidirectional_agy_acp_and_claude_stream_json_protocols
+```
+
 ## What the evidence covers
 
 | Work | Exercised here | Remaining boundary |

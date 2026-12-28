@@ -378,7 +378,19 @@ impl WorkspaceDb {
     ) -> Result<GoalSnapshot> {
         let mut guard = self.goals_mutex()?;
         let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (cur_version, cur_revision) = current_version(&tx, id)?;
+        let snapshot = Self::record_check_in(&tx, id, version, revision, check)?;
+        tx.commit()?;
+        Ok(snapshot)
+    }
+
+    fn record_check_in(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        version: i64,
+        revision: i64,
+        check: Evidence,
+    ) -> Result<GoalSnapshot> {
+        let (cur_version, cur_revision) = current_version(tx, id)?;
         if cur_version != version {
             return Err(stale_goal());
         }
@@ -408,9 +420,7 @@ impl WorkspaceDb {
             "UPDATE goals SET version=version+1 WHERE id=?1",
             params![id],
         )?;
-        let snapshot = load_snapshot(&tx, id, None)?;
-        tx.commit()?;
-        Ok(snapshot)
+        load_snapshot(tx, id, None)
     }
 
     pub fn goal_snapshot(&self, id: &str, revision: Option<i64>) -> Result<GoalSnapshot> {

@@ -32,3 +32,20 @@ Use this path only when the policy requires an independent model family. The tec
 5. Only an all-pass recommendation can settle this review job as complete, using its exact response digest. Abort blocked or rejected work after supervision. An interrupted request holds the generation until the supervisor reconciles and aborts the ticket. Another batch cannot clear a rejection for the same writer. Reproduce the failure independently and use the original repair budget and a newly pinned candidate for a correction.
 
 The API does not trigger a repair, approve a repository change, or publish anything. A recommendation does not satisfy a missing technical check. The test adapter uses synthetic identities and local observations only.
+
+## Rejection, repair and re-review
+
+Use `Scheduler::reconcile_candidate` after all of the batch's checks and the independent review have settled. A successful check or positive recommendation must have a finished ticket with the matching digest. A failure or rejection must have a supervised abort. Missing evidence, an unsettled ticket, an obsolete plan or an unverified reviewer prevents reconciliation. The host commits the technical checks, the repair ledger updates and the joint assessment in one transaction. A retry after a lost reply returns the same result.
+
+| Observation | Action |
+| --- | --- |
+| Both pass | Allow local inspection after every required criterion passes. |
+| Reviewer finds a problem but the check passes | Reproduce the finding. No failed evidence or repair budget is fabricated. |
+| Independent check fails and budget remains | Identify the affected unit, finding, diff line, exact report digest and the existing repair sequence. |
+| Attempts exhausted or evidence inconsistent | Escalate with the ledger history and the next intervention. |
+
+For a repair, reserve one writer with the exact approved output path, mount and storage capacity and the single ref `batch.repair_ref(criterion)`. Call `dispatch_candidate_repair` with the original artifact and the current decision and conditions. The scheduler pins the implementer trace to a new lease. Ordinary worker approval, reviewed preview application, transfer of the reviewed bytes, and `pin_reviewed_repair` are still required. Only settle after the checkout is released. The successful settlement digest must match the recorded reviewed write. If allocation or launch fails, inspect the reservation and explicitly reconcile the checkout and charge.
+
+Freeze the resulting commit and collect new evidence and a new blind assessment. Only a fresh independent check of the exact pending attempt consumes a round. A different budget supplied on replay cannot enlarge the existing ledger. Once strict critique starts, creating a new batch or using a legacy repair or review call cannot bypass it for that goal revision.
+
+The local scenarios in `candidate_cycle` run a fake implementer and reviewer against disposable Git repositories. They check the correction, a disagreement without independent reproduction, and escalation after two failed corrections. The test harness acts as the trusted supervisor for patch transfer and cleanup. Production intake, automatic patch approval and platform review remain outside this API.

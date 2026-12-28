@@ -199,7 +199,23 @@ impl WorkspaceDb {
         transport: &'a dyn TextTransport,
         cancel: &'a CancellationToken,
     ) -> impl std::future::Future<Output = Result<RepairOutput>> + Send + 'a {
-        let claim = self.claim_writer(goal, &job, Some(request), policy, None, |_| Ok(()));
+        self.dispatch_bound_repair(goal, job, request, policy, transport, cancel, None, |_| {
+            Ok(())
+        })
+    }
+
+    pub(crate) fn dispatch_bound_repair<'a>(
+        &'a self,
+        goal: &GoalSnapshot,
+        job: BugJob<'a>,
+        request: RepairRequest<'_>,
+        policy: &Policy,
+        transport: &'a dyn TextTransport,
+        cancel: &'a CancellationToken,
+        batch: Option<Uuid>,
+        admit: impl FnOnce(&execution::Attempt) -> Result<()>,
+    ) -> impl std::future::Future<Output = Result<RepairOutput>> + Send + 'a {
+        let claim = self.claim_writer(goal, &job, Some((request, batch)), policy, None, admit);
         async move {
             let (attempt, grant, host) = claim?;
             let grant = grant.ok_or_else(|| denied("missing repair grant"))?;
@@ -265,7 +281,7 @@ impl WorkspaceDb {
         &self,
         goal: &GoalSnapshot,
         job: &BugJob<'_>,
-        repair: Option<RepairRequest<'_>>,
+        repair: Option<(RepairRequest<'_>, Option<Uuid>)>,
         policy: &Policy,
         retry: Option<supervision::Replacement<'_>>,
         admit: impl FnOnce(&execution::Attempt) -> Result<()>,
@@ -284,7 +300,7 @@ impl WorkspaceDb {
             )
             .map_err(|_| denied("resident project does not match execution policy"))?;
         admit(&attempt)?;
-        let grant = if let Some(r) = &repair {
+        let grant = if let Some((r, _)) = &repair {
             if !goal.spec.allowed_scope.iter().any(|path| path == r.path)
                 || r.lease.identity.baseline != r.context.candidate
                 || review_head(r.checkout, &goal.spec.baseline_commit)? != r.context.candidate
@@ -334,13 +350,13 @@ impl WorkspaceDb {
                     }
                 }
             }
-            if let Some(request) = repair {
+            if let Some((request, batch)) = repair {
                 let previous = request.previous;
                 let live = load_snapshot(&tx, &goal.id, None)?;
                 if live != *goal {
                     return Err(stale_goal());
                 }
-                stage_handoff(&tx, &live, job, request, attempt.trace_id())?;
+                stage_handoff(&tx, &live, job, request, attempt.trace_id(), batch)?;
                 attempts::insert_attempt(&host, &tx, goal, &attempt)?;
                 let moved = tx.execute(
                     "UPDATE resident_writers SET trace=?1,binding_version=?2,mission_revision=?3,
@@ -554,6 +570,7 @@ impl WorkspaceDb {
         if !current {
             return Err(stale_goal());
         }
+        super::super::verification::reconcile::require_review(&tx, &live, trace, &candidate)?;
         tx.commit()?;
         Ok(())
     }
@@ -565,6 +582,7 @@ fn stage_handoff(
     job: &BugJob<'_>,
     request: RepairRequest<'_>,
     successor: &str,
+    batch: Option<Uuid>,
 ) -> Result<()> {
     if request.previous == successor {
         return Err(denied("successor must differ from previous writer"));
@@ -643,6 +661,14 @@ fn stage_handoff(
             "failure is not the latest independent check for the criterion",
         ));
     }
+    super::super::verification::reconcile::require_repair(
+        tx,
+        goal,
+        batch,
+        request.previous,
+        request.seq,
+        &failed,
+    )?;
     let plan = WorkspaceDb::plan_in(tx, goal, request.context)?;
     let Some(Step::Patch {
         criterion,

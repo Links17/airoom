@@ -2,6 +2,7 @@
 //! approval, repository approval or authority to publish.
 pub mod critique;
 mod ledger;
+pub mod reconcile;
 #[cfg(test)]
 mod tests;
 use super::{

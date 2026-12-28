@@ -10,6 +10,8 @@ mod graph;
 mod launch;
 mod ledger;
 mod pins;
+mod repair;
+pub use repair::RepairTask;
 mod resident;
 pub use resident::ResidentTask;
 mod resources;
@@ -451,6 +453,7 @@ impl Scheduler<'_> {
         checkout::require_released(&tx, p)?;
         verifier::validate_result(host, p, &outcome)?;
         critique::validate_result(host, p, &outcome)?;
+        repair::validate_result(&tx, host, p, &outcome)?;
         if let Some(trace) = ledger::trace(&tx, p.id)? {
             let attempt = host
                 .goal_attempts(&p.job.goal, p.job.revision)?

@@ -1,0 +1,377 @@
+use super::*;
+use crate::db::goals::{
+    plan::Condition, repair::Terminal, reports::Expected, residents::Verification,
+    verification::reconcile::Action, worktrees::provider::WorkspaceProvider,
+};
+
+struct Fix<'a>(&'a str, &'a str);
+#[async_trait::async_trait]
+impl TextTransport for Fix<'_> {
+    async fn probe(
+        &self,
+        p: Probe<'_>,
+        _: &CancellationToken,
+    ) -> std::result::Result<Observation, Failure> {
+        Ok(observed(p.route))
+    }
+    async fn generate(
+        &self,
+        a: &Attempt,
+        input: &str,
+        _: &CancellationToken,
+    ) -> std::result::Result<Reply, Failure> {
+        let v: serde_json::Value = serde_json::from_str(input).unwrap();
+        assert_eq!(a.operation(), Operation::Implement);
+        assert_eq!(v["unit"], "worker1");
+        assert_eq!(v["finding"]["finding"], "Counterexample");
+        assert_eq!(v["finding"]["criterion"], 1);
+        assert_eq!(v["finding"]["line"], 2);
+        assert!(v["evidence_digest"].as_str().unwrap().len() == 64);
+        assert!(!input.contains("private-owner-evidence"));
+        Ok(Reply {
+            observed: observed(a.requested()),
+            usage: Default::default(),
+            text: serde_json::json!({
+                "version":1,"baseline":v["baseline"],"path":v["path"],"find":self.0,"replace":self.1
+            })
+            .to_string(),
+        })
+    }
+}
+fn artifact(b: &Batch, i: usize, answer: &str, pass: bool) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "schema_version":1,"criterion":i,"candidate_sha":b.plan().candidate().sha,
+        "environment":"mac","verifier_version":"1","executed":1,
+        "passed":usize::from(pass),"failed":usize::from(!pass),
+        "reason":if pass{None}else{Some(format!("expected 42, got {answer}"))}
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn reject_repair_and_review_the_new_head() {
+    cycle(&["41", "42"], false).await
+}
+#[tokio::test]
+async fn failed_last_attempt_escalates_with_both_evidence_digests() {
+    cycle(&["41", "43", "44"], false).await
+}
+#[tokio::test]
+async fn reviewer_rejection_alone_never_starts_a_repair() {
+    cycle(&["41"], true).await
+}
+
+async fn cycle(values: &[&str], technical_pass: bool) {
+    let (dir, rt) = setup();
+    let (mut a, repo, pool) = fixture(dir.path(), &rt);
+    let mut spec = a.goal.spec.clone();
+    spec.allowed_scope = vec!["answer".into()];
+    a.goal = a
+        .host
+        .revise_goal(&a.goal.id, a.goal.version, spec)
+        .unwrap();
+    let mut s = rt.goal_scheduler(budget()).unwrap();
+    let binding = resident(&a.host);
+    let policy = policy(&a, "p");
+    let cancel = CancellationToken::new();
+    let db = rt
+        .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap();
+    let provider = GitProvider::new(&db, &repo, &pool);
+    let worker = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    worker.0.notify_one();
+    a.add(&mut s, &jobs(1, Role::Worker));
+    let p = s.reserve(&[a.route()]).unwrap().unwrap();
+    let receipt = s
+        .dispatch_resident(&a.host, &p, task(&a, &binding, &policy), &worker, &cancel)
+        .await
+        .unwrap();
+    let mut trace = receipt.attempt().trace_id().to_string();
+    a.host.confirm_owner_delivery(&trace, binding.id).unwrap();
+    a.host
+        .decide_worker_output(&trace, binding.id, Decision::Accepted)
+        .unwrap();
+    a.host
+        .pin_resident_candidate(&a.goal, &trace, &repo)
+        .unwrap();
+    s.settle(&a.host, &p, clean(), complete()).unwrap();
+
+    let mut previous: Option<Batch> = None;
+    for (round, &value) in values.iter().enumerate() {
+        let b = s
+            .begin_verification(
+                &a.workspace,
+                &a.host,
+                &a.goal,
+                plan(&a, &repo),
+                previous.as_ref().map(Batch::id),
+                &repo,
+            )
+            .unwrap();
+        if let Some(ref old) = previous {
+            assert!(a.host.verification_status(old).is_err());
+            assert!(s
+                .reconcile_candidate(&a.workspace, &a.host, old, &repo, 2)
+                .is_err());
+            assert!(a.host.candidate_reconciliation(old).is_err());
+            assert!(a.host.verification_status(&b).unwrap().records.is_empty());
+        }
+        a.add(&mut s, &requests(&b, &format!("check{round}")));
+        let mut artifacts = vec![];
+        for i in 0..2 {
+            let p = s.reserve(&[a.route()]).unwrap().unwrap();
+            let (_, record) = s
+                .run_verification(
+                    &a.host,
+                    &p,
+                    &provider,
+                    &b,
+                    i,
+                    DEFINITION,
+                    |path, _, invocation| {
+                        let answer = std::fs::read_to_string(path.join("answer")).unwrap();
+                        assert_eq!(answer, value);
+                        let pass = if i == 0 {
+                            answer.parse::<u32>().is_ok()
+                        } else {
+                            technical_pass || answer == "42"
+                        };
+                        let bytes = artifact(&b, i, &answer, pass);
+                        let d = digest(&bytes);
+                        artifacts.push(bytes.clone());
+                        invocation.attest(
+                            invocation.id(),
+                            Mode::Offline,
+                            bytes,
+                            d.clone(),
+                            format!("artifact://sha256/{d}"),
+                        )
+                    },
+                )
+                .unwrap();
+            s.release_checkout(&a.host, &p, &provider, clean().release, true)
+                .unwrap();
+            let outcome = if record.evidence.outcome == crate::db::goals::Outcome::Passed {
+                success(record.evidence.digest)
+            } else {
+                Outcome::Aborted
+            };
+            s.settle(&a.host, &p, clean(), outcome).unwrap()
+        }
+        let mut u = unit(&format!("crit{round}"), "blind", Role::Verify);
+        u.refs = vec![b.critique_ref()];
+        a.add(&mut s, &[u]);
+        let p = s.reserve(&[a.route()]).unwrap().unwrap();
+        let approved = digest(
+            git(
+                &repo,
+                &[
+                    "diff",
+                    "--no-color",
+                    &a.goal.spec.baseline_commit,
+                    "HEAD",
+                    "--",
+                ],
+            )
+            .as_bytes(),
+        );
+        a.host
+            .initial_assessment(
+                &b,
+                &trace,
+                &Initial {
+                    recommend: true,
+                    risks: vec![Risk::Static; 2],
+                    predicted_failures: BTreeSet::new(),
+                    evidence_digest: digest(b"private-owner-evidence"),
+                },
+            )
+            .unwrap();
+        let reviewer = Reviewer {
+            host: &a.host,
+            batch: &b,
+            mode: "behavior",
+            probes: AtomicUsize::new(0),
+        };
+        let verdict = s
+            .critique(
+                &a.host,
+                &p,
+                CritiqueTask {
+                    batch: &b,
+                    checkout: &repo,
+                    approved_diff_digest: &approved,
+                    registry: &[
+                        identity("writer", "family-a", "alpha"),
+                        identity("critique", "family-b", "beta"),
+                    ],
+                    policy: &policy,
+                },
+                &reviewer,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let Verdict::Assessed {
+            assessment,
+            digest: review_digest,
+        } = verdict
+        else {
+            panic!("missing independent verdict")
+        };
+        assert_eq!(assessment.recommends(), value == "42");
+        assert!(s
+            .reconcile_candidate(&a.workspace, &a.host, &b, &repo, 2)
+            .is_err());
+        assert_eq!(a.host.goal_snapshot(&a.goal.id, None).unwrap(), a.goal);
+        let outcome = if assessment.recommends() {
+            success(review_digest)
+        } else {
+            Outcome::Aborted
+        };
+        s.settle(&a.host, &p, clean(), outcome).unwrap();
+        let report = s
+            .reconcile_candidate(&a.workspace, &a.host, &b, &repo, 2)
+            .unwrap();
+        s = rt.goal_scheduler(budget()).unwrap();
+        assert_eq!(
+            s.reconcile_candidate(&a.workspace, &a.host, &b, &repo, 4)
+                .unwrap(),
+            report
+        );
+        a.goal = a.host.goal_snapshot(&a.goal.id, None).unwrap();
+        assert_eq!(a.goal.checks.len(), 2 * (round + 1));
+        assert_eq!(report.writer, trace);
+        let checks: Vec<_> = report
+            .criteria
+            .iter()
+            .zip(&artifacts)
+            .map(|(c, bytes)| {
+                let e = &c.evidence;
+                Verification {
+                    artifact: bytes,
+                    pin: Expected {
+                        criterion: e.criterion,
+                        candidate_sha: &e.candidate_sha,
+                        environment: &e.environment,
+                        verifier_version: &e.verifier_version,
+                        digest: &e.digest,
+                        artifact_ref: &e.artifact_ref,
+                    },
+                }
+            })
+            .collect();
+        let review = a.host.review_resident_bug(&a.goal, &trace, &repo, &checks);
+        let repair = a.host.repair_state(&a.goal.id, a.goal.revision, 1).unwrap();
+        if technical_pass {
+            assert!(repair.is_none());
+            assert!(review.is_err());
+            assert_eq!(report.criteria[1].action, Action::Reproduce);
+            return;
+        }
+        let (_, ledger) = repair.unwrap();
+        assert_eq!(ledger.budget(), 2);
+        assert_eq!(ledger.rounds_used() as usize, round);
+        if value == "42" {
+            assert_eq!(ledger.terminal(), Some(&Terminal::Accepted));
+            assert!(report.ready_for_review());
+            review.unwrap();
+            s.verified_candidate(&a.workspace, &a.host, &b, &repo)
+                .unwrap();
+            return;
+        }
+        assert!(review.is_err());
+        assert!(!report.ready_for_review());
+        let Some(&after) = values.get(round + 1) else {
+            let Action::Escalate {
+                history,
+                intervention,
+            } = &report.criteria[1].action
+            else {
+                panic!("no escalation")
+            };
+            assert!(intervention.contains("exhausted"));
+            assert_eq!(history.terminal(), Some(&Terminal::Exhausted));
+            assert_eq!(history.history().len(), 2);
+            assert_eq!(
+                history.history()[1].evidence_id,
+                report.criteria[1].evidence.digest
+            );
+            return;
+        };
+        assert!(
+            matches!(report.criteria[1].action,Action::Repair{remaining,..} if remaining as usize==2-round)
+        );
+        let mut u = unit(&format!("fix{round}"), &format!("fix{round}"), Role::Worker);
+        u.outputs = vec!["answer".into()];
+        u.refs = vec![b.repair_ref(1)];
+        u.mounts = 1;
+        u.bytes = 1000;
+        a.add(&mut s, &[u]);
+        let p = s.reserve(&[a.route()]).unwrap().unwrap();
+        let conditions = [Condition::default(), Condition::default()];
+        let request = || RepairTask {
+            batch: &b,
+            checkout: &repo,
+            job: task(&a, &binding, &policy).job,
+            path: "answer",
+            criterion: 1,
+            conditions: &conditions,
+            decision: None,
+            artifact: &artifacts[1],
+            policy: &policy,
+        };
+        let mut forged = request();
+        forged.artifact = &artifacts[0];
+        assert!(s
+            .dispatch_candidate_repair(&a.host, &p, &provider, forged, &Fix(value, after), &cancel)
+            .await
+            .is_err());
+        assert!(s.checkout_status(p.id).unwrap().is_none());
+        let (lease, output) = s
+            .dispatch_candidate_repair(
+                &a.host,
+                &p,
+                &provider,
+                request(),
+                &Fix(value, after),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let next = output.receipt().attempt().trace_id().to_owned();
+        assert_eq!(
+            s.attempt_trace(p.id).unwrap().as_deref(),
+            Some(next.as_str())
+        );
+        a.host.confirm_owner_delivery(&next, binding.id).unwrap();
+        a.host
+            .decide_worker_output(&next, binding.id, Decision::Accepted)
+            .unwrap();
+        let preview = output.preview().unwrap();
+        assert_eq!(preview.proposal().before(), value);
+        assert_eq!(preview.proposal().after(), after);
+        let reviewed = preview.proposal().digest().to_owned();
+        assert!(a
+            .host
+            .require_integrated_repair(&next, &b.repair_ref(1), "answer", &reviewed)
+            .is_err());
+        let applied = preview.apply(&provider, &reviewed, &cancel).unwrap();
+        let path = provider.validate(&lease).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("answer")).unwrap(), value);
+        std::fs::copy(path.join("answer"), repo.join("answer")).unwrap();
+        git(&repo, &["commit", "-qam", "integrated correction"]);
+        a.host
+            .pin_reviewed_repair(&a.goal, &applied, &repo)
+            .unwrap();
+        // Restore only the disposable fixture after transferring its reviewed bytes.
+        std::fs::write(path.join("answer"), value).unwrap();
+        s.release_checkout(&a.host, &p, &provider, clean().release, true)
+            .unwrap();
+        assert!(s.settle(&a.host, &p, clean(), complete()).is_err());
+        s.settle(&a.host, &p, clean(), success(reviewed)).unwrap();
+        previous = Some(b);
+        trace = next;
+    }
+    panic!("missing terminal result")
+}

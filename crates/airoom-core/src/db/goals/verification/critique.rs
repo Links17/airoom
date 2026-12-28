@@ -139,7 +139,7 @@ fn writer(conn: &Connection, b: &Batch, trace: &str) -> Result<Pin> {
     }
     Ok(pin)
 }
-fn read(conn: &Connection, b: &Batch) -> Result<Review> {
+pub(super) fn read(conn: &Connection, b: &Batch) -> Result<Review> {
     let (trace,owner,request,verdict):(String,String,Option<String>,Option<String>)=conn.query_row(
         "SELECT writer,owner_json,request_json,verdict_json FROM candidate_critiques WHERE batch=?1",
         [b.id().to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;

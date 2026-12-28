@@ -20,7 +20,8 @@ pub(in crate::db::goals) fn migrate(db: &Connection) -> Result<()> {
         batch TEXT NOT NULL REFERENCES technical_batches(id),criterion INTEGER NOT NULL,
         record TEXT NOT NULL,PRIMARY KEY(batch,criterion));",
     )?;
-    critique::migrate(db)
+    critique::migrate(db)?;
+    reconcile::migrate(db)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -64,7 +65,7 @@ impl Status {
     }
 }
 
-fn latest(db: &Connection, goal: &str, revision: i64) -> Result<Option<Batch>> {
+pub(super) fn latest(db: &Connection, goal: &str, revision: i64) -> Result<Option<Batch>> {
     let row:Option<(String,String)>=db.query_row(
         "SELECT id,plan FROM technical_batches WHERE goal=?1 AND revision=?2 ORDER BY seq DESC LIMIT 1",
         params![goal,revision],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -102,7 +103,7 @@ pub(super) fn require(db: &Connection, b: &Batch) -> Result<()> {
     Ok(())
 }
 
-fn records(db: &Connection, b: &Batch) -> Result<Vec<ResultRecord>> {
+pub(super) fn records(db: &Connection, b: &Batch) -> Result<Vec<ResultRecord>> {
     let mut stmt =
         db.prepare("SELECT record FROM technical_results WHERE batch=?1 ORDER BY criterion")?;
     let rows = stmt.query_map([b.id.to_string()], |r| r.get::<_, String>(0))?;

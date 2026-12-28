@@ -55,6 +55,31 @@ impl Scheduler<'_> {
         Ok(batch)
     }
 
+    /// Join the exact reviewer and verifier results in one workspace
+    /// transaction. A caller may repeat this after losing the response.
+    pub fn reconcile_candidate(
+        &self,
+        workspace: &str,
+        host: &WorkspaceDb,
+        batch: &Batch,
+        checkout: &Path,
+        budget: u8,
+    ) -> Result<crate::db::goals::verification::reconcile::Reconciliation> {
+        check_host(self.runtime, workspace, host)?;
+        let (goal, rev) = batch.plan().goal();
+        if !host.scheduler_ready(goal, rev)? {
+            return Err(invalid("inactive goal"));
+        }
+        batch
+            .plan()
+            .check_checkout(&host.goal_snapshot(goal, None)?, checkout)?;
+        let guard = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let (finished, aborted) = self.settled_checks(workspace, batch.plan())?;
+        let result = host.reconcile_checks(batch, budget, &finished, &aborted)?;
+        guard.commit()?;
+        Ok(result)
+    }
+
     /// Technical gate only. Review and delivery require their own checks.
     pub fn verified_candidate(
         &self,

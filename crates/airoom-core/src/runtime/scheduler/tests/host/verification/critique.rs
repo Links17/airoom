@@ -49,7 +49,12 @@ impl TextTransport for Reviewer<'_> {
         let value: serde_json::Value = serde_json::from_str(input).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 5);
         assert_eq!(value["criteria"], serde_json::json!(["parse", "boundary"]));
-        assert!(value["diff"].as_str().unwrap().contains("+41"));
+        let diff = value["diff"].as_str().unwrap();
+        if self.mode != "behavior" {
+            assert!(diff.contains("+41"))
+        }
+        let rejected = self.mode == "reject"
+            || (self.mode == "behavior" && !diff.lines().any(|line| line == "+42"));
         assert!(!input.contains(&digest(b"private-owner-evidence")));
         assert!(!input.contains("predicted_failures"));
         if self.mode == "pending" {
@@ -64,7 +69,7 @@ impl TextTransport for Reviewer<'_> {
             "candidate":value["candidate"],
             "findings":[
                 {"criterion":0,"finding":"Pass","line":1},
-                {"criterion":if self.mode=="duplicate"{0}else{1},"finding":if self.mode=="reject"{"Counterexample"}else{"Pass"},"line":2}
+                {"criterion":if self.mode=="duplicate"{0}else{1},"finding":if rejected{"Counterexample"}else{"Pass"},"line":2}
             ]
         });
         if self.mode == "extra" {
@@ -284,3 +289,5 @@ async fn strict_critique_blinds_owner_and_blocks_unverified_or_shared_routes() {
         previous = Some(b);
     }
 }
+
+mod candidate_cycle;

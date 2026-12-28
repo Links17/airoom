@@ -687,6 +687,11 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
 
 #[tokio::test]
 async fn room_claim_and_dispatch_roll_back_together_and_reject_replayed_grants() {
+    rejected_claim("RAISE(ABORT,'lost link')").await;
+    rejected_claim("RAISE(IGNORE)").await;
+}
+
+async fn rejected_claim(failure: &str) {
     let (dir, rt) = setup();
     let mut a = Project::open(&rt, dir.path(), "a");
     let room = setup_room(&mut a);
@@ -722,7 +727,11 @@ async fn room_claim_and_dispatch_roll_back_together_and_reject_replayed_grants()
     let db = rt
         .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .unwrap();
-    db.execute_batch("CREATE TRIGGER reject_link BEFORE INSERT ON goal_room_runs BEGIN SELECT RAISE(ABORT,'lost link'); END;").unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER reject_link BEFORE INSERT ON goal_room_runs BEGIN SELECT {failure}; END;"
+    ))
+    .unwrap();
+    worker.0.notify_one();
     assert!(s
         .dispatch_room(&p, &grant, task(&a, &binding, &policy), &worker, &cancel)
         .await

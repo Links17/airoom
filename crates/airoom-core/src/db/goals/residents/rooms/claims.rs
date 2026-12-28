@@ -112,7 +112,9 @@ pub(crate) fn claim(
     if !current {
         return Err(denied());
     }
-    db.execute(
+    // Absence of a room run denotes a direct dispatch at delivery time.
+    // Never start the worker when SQLite silently ignored the link.
+    let linked = db.execute(
         "INSERT INTO goal_room_runs(source,ticket,trace,predecessor) VALUES(?1,?2,?3,?4)",
         params![
             grant.source,
@@ -121,6 +123,9 @@ pub(crate) fn claim(
             previous.map(|(_, trace)| trace)
         ],
     )?;
+    if linked != 1 {
+        return Err(invalid("room dispatch link was not recorded"));
+    }
     Ok(())
 }
 
@@ -538,7 +543,7 @@ impl Access<'_> {
         if !run.active_writer
             || !self.roster.contains(&run.owner)
             || owner(&tx, run.owner, now_ms)? != view.receipt.owner
-            || self.original_message(&tx, source)?.1 != digest
+            || original_message(&tx, self.room, source)?.1 != digest
         {
             return Err(denied());
         }

@@ -93,7 +93,7 @@ fn validate_answer(answer: &Answer) -> Result<()> {
 
 impl WorkspaceDb {
     pub fn request_decision(&self, goal: &GoalSnapshot, key: DecisionKey) -> Result<Ticket> {
-        self.apply_decision(goal, key, None, None)
+        self.request_with_deadline(goal, key, None)
     }
 
     /// Bind a host deadline to a pending interaction. A repeated poll never
@@ -104,7 +104,7 @@ impl WorkspaceDb {
         key: DecisionKey,
         expires_ms: i64,
     ) -> Result<Ticket> {
-        self.apply_decision(goal, key, None, Some(expires_ms))
+        self.request_with_deadline(goal, key, Some(expires_ms))
     }
 
     /// The host re-derives the current policy key independently of the
@@ -116,9 +116,28 @@ impl WorkspaceDb {
         ticket: &Ticket,
         answer: Answer,
     ) -> Result<Ticket> {
+        let mut conn = self.goals_mutex()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::answer_in(tx, goal, current_key, ticket, answer)
+    }
+
+    // The caller may have checked a room binding in this same transaction.
+    // Changed policy retires the previous generation even on a rejected reply.
+    pub(super) fn answer_in(
+        tx: rusqlite::Transaction<'_>,
+        goal: &GoalSnapshot,
+        current_key: &DecisionKey,
+        ticket: &Ticket,
+        answer: Answer,
+    ) -> Result<Ticket> {
         if ticket.goal_id != goal.id || ticket.revision != goal.revision {
             return Err(invalid("decision belongs to another goal or revision"));
         }
+        let live = load_snapshot(&tx, &goal.id, None)?;
+        if live.revision != goal.revision || live.version != goal.version {
+            return Err(stale_goal());
+        }
+        super::supervision::running(&tx, &live.id, live.revision)?;
         if current_key != &ticket.key {
             // The host may be the first observer of a changed policy. Retire
             // only the exact stored generation, never a newer decision or an
@@ -126,13 +145,6 @@ impl WorkspaceDb {
             if current_key.criterion == ticket.key.criterion
                 && current_key.question == ticket.key.question
             {
-                let mut conn = self.goals_mutex()?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let live = load_snapshot(&tx, &goal.id, None)?;
-                if live.revision != goal.revision || live.version != goal.version {
-                    return Err(stale_goal());
-                }
-                super::supervision::running(&tx, &live.id, live.revision)?;
                 let saved: Option<String> = tx
                     .query_row(
                         "SELECT key_json FROM goal_decisions WHERE goal_id=?1 AND revision=?2
@@ -157,19 +169,20 @@ impl WorkspaceDb {
             return Err(invalid("decision context changed"));
         }
         validate_answer(&answer)?;
-        self.apply_decision(
-            goal,
+        let receipt = resolve(
+            &tx,
+            &live,
             ticket.key.clone(),
             Some((ticket.generation, answer)),
-            None,
-        )
+        )?;
+        tx.commit()?;
+        Ok(receipt)
     }
 
-    fn apply_decision(
+    fn request_with_deadline(
         &self,
         goal: &GoalSnapshot,
         key: DecisionKey,
-        submitted: Option<(i64, Answer)>,
         expires_ms: Option<i64>,
     ) -> Result<Ticket> {
         let mut conn = self.goals_mutex()?;
@@ -179,7 +192,7 @@ impl WorkspaceDb {
             return Err(stale_goal());
         }
         super::supervision::running(&tx, &live.id, live.revision)?;
-        let mut ticket = resolve(&tx, &live, key, submitted)?;
+        let mut ticket = resolve(&tx, &live, key, None)?;
         if let Some(expires) = expires_ms {
             ticket = expiry::bind(&tx, &ticket, expires, chrono::Utc::now().timestamp_millis())?;
         }
@@ -259,5 +272,8 @@ pub(super) fn resolve(
         params![goal.id,goal.revision,ticket.key.criterion,ticket.key.question,ticket.generation,
             serde_json::to_string(&ticket.key)?,ticket.answer.as_ref().map(serde_json::to_string).transpose()?]
     )?;
+    // Only actual changes reach this point. Polling an existing question or
+    // replaying its recorded answer must preserve any later, fresh signoff.
+    super::residents::rooms::decision_changed(tx, goal)?;
     Ok(ticket)
 }

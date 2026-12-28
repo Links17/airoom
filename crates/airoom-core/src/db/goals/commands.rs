@@ -2,8 +2,8 @@
 //! at a trusted host. Reading a frame never reserves an execution slot.
 mod feed;
 mod pending;
-pub(super) use pending::pending as pending_in;
 pub use pending::Prompt;
+pub(super) use pending::{pending as pending_in, prompt_id};
 mod receipts;
 use super::{
     load_snapshot, stale_goal,

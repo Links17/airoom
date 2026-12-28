@@ -556,6 +556,72 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
         &confirmed,
     )
     .await;
+    // A later business question must not leave an old approval current.
+    // Replying is not a signoff, even when the tested commit is unchanged.
+    use crate::db::goals::{
+        decisions::{Answer, DecisionKey, Kind},
+        residents::rooms::BusinessGrant,
+    };
+    let key = DecisionKey {
+        criterion: 0,
+        question: "Which market?".into(),
+        scope: "catalog".into(),
+        risk: "low".into(),
+        authority: "requester".into(),
+        constraints: "local".into(),
+        kind: Kind::Business,
+    };
+    let ticket = a.host.request_decision(&fresh, key.clone()).unwrap();
+    let blocked = read_client();
+    assert_eq!(blocked["pending"].as_array().unwrap().len(), 1);
+    assert!(
+        blocked["runs"][0]["acceptance"].is_null(),
+        "new question still displays old approval"
+    );
+    assert_eq!(blocked["runs"][0]["phase"], "Verified");
+    assert!(ar
+        .accept_verified("source", event, fresh.version, &repo, true, 17)
+        .is_err());
+    // Simulate an older workspace that pre-dates signoff invalidation.
+    // The pending prompt still hides that approval, even before answering.
+    assert_eq!(
+        rt.goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap()
+            .execute(
+                "UPDATE goal_room_runs SET accepted_event=?1 WHERE trace=?2 AND accepted_event IS NULL",
+                rusqlite::params![id.to_string(), trace],
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(read_client(), blocked);
+    let prompt = blocked["pending"][0]["id"].as_str().unwrap();
+    let answer = || {
+        ar.answer_business(
+            BusinessGrant {
+                source: "source",
+                goal: &fresh,
+                ticket: &ticket,
+                current_key: &key,
+                can_decide: true,
+            },
+            prompt,
+            Answer::Choice("local".into()),
+        )
+        .unwrap()
+    };
+    let reply = answer();
+    assert_eq!(read_client()["pending"], serde_json::json!([]));
+    assert_eq!(reconnect().runs[0].phase, RoomPhase::Verified);
+    assert!(reconnect().runs[0].acceptance.is_none());
+    let updated = ar
+        .accept_verified("source", event, fresh.version, &repo, true, 18)
+        .unwrap();
+    assert_ne!(id, updated);
+    assert_eq!(answer(), reply);
+    assert_eq!(a.host.request_decision(&fresh, key).unwrap(), reply);
+    assert_eq!(reconnect().runs[0].acceptance, Some(updated));
+    assert_eq!(worker.1.load(Ordering::SeqCst), 1);
     let mut failed = fresh.checks[0].clone();
     failed.outcome = crate::db::goals::Outcome::Failed;
     failed.digest = "f".repeat(64);

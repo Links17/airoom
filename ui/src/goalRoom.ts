@@ -60,6 +60,7 @@ export function matchRoomProgress(expected: RoomSource, value: RoomProgress): Ro
       }
     }
     if (run.phase === 'Accepted') {
+      if (value.pending.length) throw new Error('Room acceptance conflicts with a pending decision');
       if (!run.acceptance || !run.candidate || run.result_success !== true || !run.evidence.length ||
           run.evidence.some(e => e.candidate !== run.candidate || e.outcome !== 'Passed')) {
         throw new Error('Missing room acceptance evidence');

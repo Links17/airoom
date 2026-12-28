@@ -11,6 +11,17 @@ pub struct Prompt {
     pub expires_ms: Option<i64>,
 }
 
+pub(in crate::db::goals) fn prompt_id(
+    goal: &str,
+    revision: i64,
+    criterion: usize,
+    question: &str,
+    generation: i64,
+) -> Result<String> {
+    let encoded = serde_json::to_vec(&(goal, revision, criterion, question, generation))?;
+    Ok(format!("{:x}", Sha256::digest(encoded)))
+}
+
 pub(in crate::db::goals) fn pending(
     conn: &Connection,
     goal: &str,
@@ -43,8 +54,7 @@ pub(in crate::db::goals) fn pending(
     let mut prompts = Vec::new();
     for row in rows {
         let (criterion, question, generation, expires_ms) = row?;
-        let encoded = serde_json::to_vec(&(goal, revision, criterion, &question, generation))?;
-        let id = format!("{:x}", Sha256::digest(encoded));
+        let id = prompt_id(goal, revision, criterion, &question, generation)?;
 
         prompts.push(Prompt {
             id,

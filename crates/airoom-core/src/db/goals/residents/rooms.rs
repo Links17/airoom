@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod business;
+pub use business::BusinessGrant;
 mod claims;
 pub(crate) use claims::{claim, verified};
 pub use claims::{DispatchGrant, Phase, Progress, Run};
@@ -49,6 +51,22 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
     BEGIN
         UPDATE goal_room_intake SET detached=1 WHERE room=OLD.room_id AND goal=OLD.goal_id;
     END;",
+    )?;
+    Ok(())
+}
+
+/// A new question or answer supersedes the local signoff for this revision.
+/// Keep the verified candidate and its evidence for an explicit fresh decision.
+pub(in crate::db::goals) fn decision_changed(
+    tx: &rusqlite::Transaction<'_>,
+    goal: &crate::db::goals::GoalSnapshot,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE goal_room_runs SET accepted_event=NULL
+         WHERE accepted_event IS NOT NULL AND source IN (
+             SELECT source FROM goal_room_intake WHERE goal=?1 AND revision=?2 AND detached=0
+         )",
+        params![goal.id, goal.revision],
     )?;
     Ok(())
 }
@@ -367,10 +385,7 @@ impl Access<'_> {
         command: &crate::db::goals::commands::Command,
         granted: ControlGrant,
     ) -> Result<crate::db::goals::commands::Receipt> {
-        use crate::db::goals::{
-            commands::{self, Change},
-            current_version,
-        };
+        use crate::db::goals::commands::{self, Change};
         if !matches!(
             (granted, &command.change),
             (ControlGrant::Context, Change::AppendContext { .. })
@@ -382,17 +397,29 @@ impl Access<'_> {
         }
         let mut guard = self.workspace.goals_mutex()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let fingerprint = self.verify_source(&tx, source, &command.goal)?;
+        let fingerprint = self.live_request(&tx, source, &command.goal, revision)?;
+        commands::apply_in(tx, command, Some((&fingerprint, revision)))
+    }
+
+    fn live_request(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        source: &str,
+        goal: &str,
+        revision: i64,
+    ) -> Result<String> {
+        use crate::db::goals::current_version;
+        let fingerprint = self.verify_source(tx, source, goal)?;
         let live: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM goal_room_intake
              WHERE source=?1 AND room=?2 AND goal=?3 AND revision=?4
                AND fingerprint=?5 AND detached=0)",
-            params![source, self.room, command.goal, revision, fingerprint],
+            params![source, self.room, goal, revision, fingerprint],
             |row| row.get(0),
         )?;
-        if !live || current_version(&tx, &command.goal)?.1 != revision {
+        if !live || current_version(tx, goal)?.1 != revision {
             return Err(denied());
         }
-        commands::apply_in(tx, command, Some((&fingerprint, revision)))
+        Ok(fingerprint)
     }
 }

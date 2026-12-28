@@ -39,6 +39,14 @@ Use the same command ID and payload when the reply is lost. The host checks memb
 
 Pausing the goal leaves the room available for a resume command. Pausing the room itself prevents all writes through that room, including retries, until the room is active again. The existing workspace controls remain independent. This host API does not expose a new remote action or chat button.
 
+## Answer a business question
+
+Only the prompt ID and answer come from the client. For each reply, authenticate the original requester and confirm that they may answer this specific question. Reconstruct a fresh `BusinessGrant` using the original source ID, the live goal snapshot, the issued ticket and the independently derived policy key. Pass it to `Access::answer_business`. This method is for a trusted host. It does not add a remote endpoint, choose a UX option, approve a tool or sign off a result.
+
+Use the prompt ID from the pending list. Never infer it from the display text. A change to the policy for the same question retires its old generation. An expired, superseded or detached request cannot record a new choice. If the host loses the response, it may replay the same answer with the original ticket after checking permission again. An identical reply recovers the saved outcome without another event. A different answer is rejected. A declined answer is a recorded outcome, separate from an unanswered question.
+
+A new decision after signoff invalidates that signoff for the current goal revision. Independent check evidence remains available. A reply clears the pending question, but only a fresh explicit acceptance can mark the candidate accepted again. Replaying the same question or answer leaves a later signoff intact.
+
 ## Verification
 
 Run `cargo test --offline --locked -p airoom-core --lib room`. These tests use temporary SQLite databases, synthetic user messages and local replies. They exercise contention between independent connections, transaction rollback, reconnects, changed messages, roster changes, revoked access, revision changes and room detachment.

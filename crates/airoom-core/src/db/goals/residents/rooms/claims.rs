@@ -294,10 +294,13 @@ impl Access<'_> {
                 && row.get::<_, Option<i64>>(4)? == Some(version)
                 && !evidence.is_empty()
                 && row.get::<_, bool>(8)?;
+            // An older workspace may already contain both a pending
+            // question and a prior signoff. Never replay that as Accepted.
             let acceptance = row
                 .get::<_, Option<String>>(7)?
                 .map(|s| uuid(&s))
-                .transpose()?;
+                .transpose()?
+                .filter(|_| verified && pending.is_empty());
             let state = d.inspect(now_ms);
             let active = current && row.get::<_, bool>(9)?;
             runs.push(Run {
@@ -314,7 +317,7 @@ impl Access<'_> {
                 candidate: row.get(5)?,
                 evidence,
                 active_writer: active,
-                acceptance: acceptance.filter(|_| verified),
+                acceptance,
             });
         }
         Ok(Progress {

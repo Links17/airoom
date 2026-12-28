@@ -46,3 +46,13 @@ test('the source acknowledgement is distinct from a missing worker acknowledgeme
   assert.throws(() => matchRoomProgress(source, { ...base, acknowledgement: null, runs: [claimed] }));
   assert.throws(() => read({ ...accepted, result_success: 'unknown' }));
 });
+
+test('a later question requires a fresh signoff even when the commit is unchanged', () => {
+  const pending = [{ id: 'new', criterion: 0, question: 'Which market?', expires_ms: null }];
+  const withQuestion = attempt => matchRoomProgress(source, { ...base, runs: [attempt], pending });
+  const verified = { ...accepted, phase: 'Verified', acceptance: null };
+  assert.equal(withQuestion(verified).pending[0].id, 'new');
+  assert.throws(() => withQuestion(accepted), /acceptance/i);
+  assert.equal(read(verified).runs[0].acceptance, null);
+  assert.equal(read({ ...accepted, acceptance: 'fresh' }).runs[0].acceptance, 'fresh');
+});

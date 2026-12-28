@@ -35,6 +35,36 @@ pub(super) fn eligible(host: &WorkspaceDb, job: &Job) -> Result<bool> {
     host.wake_ready(owner, &job.goal, chrono::Utc::now().timestamp_millis())
 }
 impl Scheduler<'_> {
+    /// Explicit local recovery for one authorized room and resident. Success
+    /// means a notice was persisted, never that the owner consumed a result.
+    /// Each dispatch is rechecked and committed separately. Return only new
+    /// messages and failed events so an idle scan has no output.
+    pub fn recover_room_notices(
+        &self,
+        workspace: &str,
+        access: &crate::db::goals::residents::rooms::Access<'_>,
+        resident: Uuid,
+        can_publish: bool,
+        now_ms: i64,
+    ) -> Result<Vec<(Uuid, Result<Uuid>)>> {
+        if !can_publish {
+            return Err(AiRoomError::Permission(
+                "room notice permission required".into(),
+            ));
+        }
+        let stamp = check_host(self.runtime, workspace, access.workspace)?;
+        let mut notices = Vec::new();
+        for observed in access.notice_dispatches(stamp, resident, now_ms)? {
+            if let Some(result) = access
+                .catch_up_transition(stamp, &observed, can_publish, now_ms)
+                .transpose()
+            {
+                notices.push((observed.id, result));
+            }
+        }
+        Ok(notices)
+    }
+
     pub fn wake(
         &self,
         workspace: &str,

@@ -447,6 +447,26 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
     );
     assert_eq!(replay["runs"][0]["ack_overdue"], false);
 
+    let writer = rt
+        .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap();
+    writer
+        .execute(
+            "UPDATE messages SET content='changed' WHERE id='source'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        ar.publish_transition(&a.goal.id, "source", true, 12)
+            .is_err(),
+        "edited original still received a result notice"
+    );
+    writer
+        .execute(
+            "UPDATE messages SET content='synthetic' WHERE id='source'",
+            [],
+        )
+        .unwrap();
     assert!(ar
         .publish_transition(&a.goal.id, "source", true, 12)
         .unwrap()
@@ -519,6 +539,12 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
         .unwrap();
     assert_eq!(reconnect().runs[0].phase, RoomPhase::Verified);
     assert_eq!(reconnect().runs[0].evidence[0].artifact_ref, artifact);
+    let publish = || {
+        ar.publish_transition(&fresh.id, "source", true, 16)
+            .unwrap()
+    };
+    let first_verified = publish().unwrap();
+    assert!(publish().is_none());
     assert!(ar
         .accept_verified("source", event, fresh.version, &repo, false, 15)
         .is_err());
@@ -541,6 +567,9 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
     assert_eq!(reconnect().runs[0].phase, RoomPhase::Accepted);
     assert_eq!(reconnect().runs[0].acceptance, Some(id));
     let confirmed = read_client();
+    let accepted_notice = publish().unwrap();
+    assert_ne!(accepted_notice, first_verified);
+    assert!(publish().is_none());
     assert_eq!(confirmed["runs"][0]["phase"], "Accepted");
     assert_eq!(confirmed["runs"][0]["acceptance"], serde_json::json!(id));
     assert_eq!(confirmed["runs"][0]["evidence"][0]["artifact"], artifact);
@@ -579,6 +608,10 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
         "new question still displays old approval"
     );
     assert_eq!(blocked["runs"][0]["phase"], "Verified");
+    let reopened_notice = publish().expect("old verification suppressed a new request for signoff");
+    assert_ne!(reopened_notice, first_verified);
+    assert_ne!(reopened_notice, accepted_notice);
+    assert!(publish().is_none());
     assert!(ar
         .accept_verified("source", event, fresh.version, &repo, true, 17)
         .is_err());
@@ -618,6 +651,9 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
         .accept_verified("source", event, fresh.version, &repo, true, 18)
         .unwrap();
     assert_ne!(id, updated);
+    let new_approval = publish().unwrap();
+    assert_ne!(new_approval, accepted_notice);
+    assert!(publish().is_none());
     assert_eq!(answer(), reply);
     assert_eq!(a.host.request_decision(&fresh, key).unwrap(), reply);
     assert_eq!(reconnect().runs[0].acceptance, Some(updated));
@@ -641,6 +677,12 @@ async fn room_result_delivery_verified_and_accepted_are_separate_across_reopens(
         )
         .unwrap();
     assert!(rt.desktop_goal_sync(&a.workspace, query()).is_err());
+    writer
+        .execute("DELETE FROM messages WHERE id='source'", [])
+        .unwrap();
+    assert!(ar
+        .publish_transition(&a.goal.id, "source", true, 20)
+        .is_err());
 }
 
 #[tokio::test]
@@ -777,6 +819,33 @@ async fn room_retry_needs_fresh_permission_and_keeps_both_event_ids() {
     assert_ne!(progress.runs[0].event, progress.runs[1].event);
     assert_eq!(progress.runs[1].ticket, next.id);
     assert_eq!(progress.runs[1].phase, RoomPhase::ResultRecorded);
+    let removed = Access { roster: &[], ..ar };
+    assert!(
+        removed
+            .publish_transition(&a.goal.id, "source", true, 13)
+            .is_err(),
+        "removed owner still received a result notice"
+    );
+    let stamp = crate::runtime::scheduler::check_host(&rt, &a.workspace, &a.host).unwrap();
+    let obsolete = a.host.resident_dispatch(&trace).unwrap().unwrap();
+    assert!(ar
+        .catch_up_transition(stamp, &obsolete, true, 14)
+        .unwrap()
+        .is_none());
+    let current = a
+        .host
+        .resident_dispatch(&progress.runs[1].trace)
+        .unwrap()
+        .unwrap();
+    let detached = a
+        .host
+        .set_goal_room(&a.goal.id, a.goal.version, &room, false)
+        .unwrap();
+    assert!(ar.catch_up_transition(stamp, &current, true, 15).is_err());
+    a.host
+        .set_goal_room(&a.goal.id, detached.version, &room, true)
+        .unwrap();
+    assert!(ar.catch_up_transition(stamp, &current, true, 16).is_err());
 }
 
 #[test]
@@ -835,4 +904,235 @@ fn room_operator_replay_rejects_detached_or_superseded_threads() {
         assert!(read().is_err());
         assert!(a.host.goal_snapshot(&latest.id, None).is_ok());
     }
+}
+
+// A restarted supervisor has a dispatch, no conversation session and no
+// authority to acknowledge an owner delivery.
+#[tokio::test]
+async fn room_notice_after_restart_is_atomic_and_never_acknowledges_the_owner() {
+    use crate::db::goals::residents::Change;
+    let (dir, rt) = setup();
+    let mut a = Project::open(&rt, dir.path(), "a");
+    let room = setup_room(&mut a);
+    let binding = resident(&a.host);
+    let ids = [binding.id];
+    let workspace = a.workspace.clone();
+    let connect = || {
+        rt.goal_connection(&workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap()
+    };
+    let db = connect();
+    db.execute(
+        "UPDATE messages SET sender_id='requester' WHERE id='source'",
+        [],
+    )
+    .unwrap();
+    let request = Access {
+        actor: Some("requester"),
+        ..access(&a, &room, &ids)
+    };
+    let r = request.receive("source", &a.goal.id, 1, &ids, 12).unwrap();
+    let grant = DispatchGrant {
+        access: &request,
+        source: "source",
+        acknowledgement: r.acknowledgement.unwrap(),
+        can_dispatch: true,
+        can_retry: false,
+    };
+    let mut scheduler = rt.goal_scheduler(budget()).unwrap();
+    a.add(&mut scheduler, &jobs(1, Role::Worker));
+    let permit = scheduler.reserve(&[a.route()]).unwrap().unwrap();
+    let policy = policy(&a, "p");
+    let worker = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    worker.0.notify_one();
+    scheduler
+        .dispatch_room(
+            &permit,
+            &grant,
+            task(&a, &binding, &policy),
+            &worker,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let reopened = WorkspaceDb::goal_host_connection(connect());
+    let observed = reopened.pending_dispatches().unwrap().remove(0);
+    assert!(observed.terminal_ms.is_some() && observed.delivered_ms.is_none());
+    let stamp = crate::runtime::scheduler::check_host(&rt, &a.workspace, &a.host).unwrap();
+    let supervisor = Access {
+        workspace: &reopened,
+        actor: Some("supervisor"),
+        ..request
+    };
+    let online = Access {
+        workspace: &a.host,
+        ..supervisor
+    };
+    let scan = || scheduler.recover_room_notices(&a.workspace, &online, binding.id, true, 14);
+    assert!(scheduler
+        .recover_room_notices(&a.workspace, &online, binding.id, false, 14)
+        .is_err());
+    assert!(scheduler
+        .recover_room_notices(&a.workspace, &supervisor, binding.id, true, 14)
+        .is_err());
+    assert!(scheduler
+        .recover_room_notices(&a.workspace, &online, Uuid::new_v4(), true, 14)
+        .is_err());
+    let unrelated = Access {
+        room: "other",
+        ..online
+    };
+    assert!(scheduler
+        .recover_room_notices(&a.workspace, &unrelated, binding.id, true, 14)
+        .unwrap()
+        .is_empty());
+    use crate::db::goals::supervision::{Control, Limits};
+    let paused = a
+        .host
+        .configure_supervision(&a.goal, 0, Control::Paused, Limits::default())
+        .unwrap();
+    assert!(scan().unwrap().is_empty());
+    a.host
+        .configure_supervision(&a.goal, paused.version, Control::Running, Limits::default())
+        .unwrap();
+    let mut old_stamp = stamp;
+    old_stamp.generation += 1;
+    assert!(supervisor
+        .catch_up_transition(old_stamp, &observed, true, 14)
+        .is_err());
+    let publish = || supervisor.catch_up_transition(stamp, &observed, true, 14);
+    let count = || {
+        db.query_row("SELECT count(*) FROM goal_room_notices", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert!(supervisor
+        .catch_up_transition(stamp, &observed, false, 14)
+        .is_err());
+    assert!(Access {
+        member: false,
+        ..supervisor
+    }
+    .catch_up_transition(stamp, &observed, true, 14)
+    .is_err());
+    assert!(Access {
+        can_request: false,
+        ..supervisor
+    }
+    .catch_up_transition(stamp, &observed, true, 14)
+    .is_err());
+    let mut stale = observed.clone();
+    stale.id = Uuid::new_v4();
+    assert!(supervisor
+        .catch_up_transition(stamp, &stale, true, 14)
+        .unwrap()
+        .is_none());
+    db.execute(
+        "UPDATE messages SET sender_id='other' WHERE id='source'",
+        [],
+    )
+    .unwrap();
+    assert!(publish().is_err());
+    let mut failed = scan().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0, observed.id);
+    assert!(failed.remove(0).1.is_err());
+    db.execute(
+        "UPDATE messages SET sender_id='requester' WHERE id='source'",
+        [],
+    )
+    .unwrap();
+    db.execute("UPDATE rooms SET is_paused=1 WHERE id=?1", [&room])
+        .unwrap();
+    assert!(publish().is_err());
+    db.execute("UPDATE rooms SET is_paused=0 WHERE id=?1", [&room])
+        .unwrap();
+    assert_eq!(count(), 0);
+    db.execute_batch("CREATE TRIGGER lose_notice BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'lost notice'); END;").unwrap();
+    assert!(publish().is_err());
+    assert_eq!(count(), 0);
+    db.execute_batch("DROP TRIGGER lose_notice").unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER ignore_notice BEFORE INSERT ON messages BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    assert!(
+        publish().is_err(),
+        "suppressed message left a false notice receipt"
+    );
+    assert_eq!(count(), 0);
+    db.execute_batch("DROP TRIGGER ignore_notice").unwrap();
+    let before = a.host.goal_frame(None).unwrap();
+    let another = WorkspaceDb::goal_host_connection(connect());
+    let barrier = std::sync::Barrier::new(2);
+    let recover = |host: &WorkspaceDb| {
+        let current = Access {
+            workspace: host,
+            actor: Some("supervisor"),
+            room: &room,
+            member: true,
+            can_request: true,
+            roster: &ids,
+        };
+        barrier.wait();
+        current
+            .catch_up_transition(stamp, &observed, true, 14)
+            .unwrap()
+    };
+    let message = std::thread::scope(|scope| {
+        let left = scope.spawn(|| recover(&reopened));
+        let right = scope.spawn(|| recover(&another));
+        let ids = [left.join().unwrap(), right.join().unwrap()];
+        assert_eq!(ids.iter().flatten().count(), 1);
+        ids.into_iter().flatten().next().unwrap()
+    });
+    assert!(publish().unwrap().is_none());
+    assert!(request
+        .publish_transition(&a.goal.id, "source", true, 15)
+        .unwrap()
+        .is_none());
+    assert_eq!(count(), 1);
+    let summary: String = db
+        .query_row(
+            "SELECT m.content FROM messages m JOIN messages_fts f ON f.message_id=m.id
+         WHERE m.id=?1 AND m.room_id=?2 AND m.reply_to_id='source'
+         AND m.sender_kind='system' AND m.content=f.content",
+            rusqlite::params![message.to_string(), room],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(summary, "Worker result recorded. Owner delivery pending.");
+    assert_eq!(a.host.goal_frame(None).unwrap(), before);
+    assert_eq!(reopened.pending_dispatches().unwrap(), [observed.clone()]);
+    a.host
+        .confirm_owner_delivery(&observed.trace, binding.id)
+        .unwrap();
+    assert!(publish().unwrap().is_none());
+    assert_eq!(count(), 1);
+    let current = reopened.pending_dispatches().unwrap().remove(0);
+    let mut notices = scan().unwrap();
+    assert_eq!(notices.len(), 1);
+    let (event, sent) = notices.remove(0);
+    assert_eq!(event, current.id);
+    assert_ne!(sent.unwrap(), message);
+    assert!(scan().unwrap().is_empty());
+    assert_eq!(count(), 2);
+    a.host
+        .edit_resident(
+            &Editor {
+                actor: Uuid::new_v4(),
+                can_edit: true,
+            },
+            binding.id,
+            binding.version,
+            Change::Enabled(false),
+            17,
+        )
+        .unwrap();
+    assert!(supervisor
+        .catch_up_transition(stamp, &current, true, 18)
+        .is_err());
+    assert_eq!(count(), 2);
+    assert_eq!(worker.1.load(Ordering::SeqCst), 1);
 }

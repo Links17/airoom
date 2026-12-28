@@ -147,14 +147,20 @@ fn acknowledge(
 }
 fn reply(tx: &Connection, room: &str, source: &str, ack: &str, content: &str) -> Result<()> {
     let created_at = chrono::Utc::now().to_rfc3339();
-    tx.execute(
+    if tx.execute(
         "INSERT INTO messages (id, room_id, sender_kind, sender_id, sender_name, content, tool_calls_json, attachments_json, reply_to_id, created_at) VALUES (?1, ?2, 'system', NULL, 'Goals', ?3, '[]', '[]', ?4, ?5)",
         rusqlite::params![ack, room, content, source, created_at],
-    )?;
-    tx.execute(
+    )? != 1
+    {
+        return Err(invalid("room reply was not recorded"));
+    }
+    if tx.execute(
         "INSERT INTO messages_fts (message_id, room_id, sender_name, content) VALUES (?1, ?2, 'Goals', ?3)",
         rusqlite::params![ack, room, content],
-    )?;
+    )? != 1
+    {
+        return Err(invalid("room reply was not indexed"));
+    }
     Ok(())
 }
 
@@ -208,17 +214,30 @@ impl Access<'_> {
     }
 
     fn source_digest(&self, db: &Connection, source: &str) -> Result<String> {
-        let data = db
+        let (sender, digest) = self.original_message(db, source)?;
+        if sender.as_deref() != self.actor {
+            return Err(denied());
+        }
+        Ok(digest)
+    }
+
+    // A supervisor can be a different actor. The original sender (including
+    // a null local user) remains part of the immutable request fingerprint.
+    fn original_message(&self, db: &Connection, source: &str) -> Result<(Option<String>, String)> {
+        let (sender, data) = db
             .query_row(
-                "SELECT content,attachments_json,reply_to_id,created_at FROM messages
-             WHERE id=?1 AND room_id=?2 AND sender_kind='user' AND sender_id IS ?3",
-                params![source, self.room, self.actor],
+                "SELECT sender_id,content,attachments_json,reply_to_id,created_at FROM messages
+             WHERE id=?1 AND room_id=?2 AND sender_kind='user'",
+                params![source, self.room],
                 |r| {
                     Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(0)?,
+                        (
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, String>(4)?,
+                        ),
                     ))
                 },
             )
@@ -227,8 +246,8 @@ impl Access<'_> {
         if data.0.trim().is_empty() {
             return Err(invalid("expected a project request"));
         }
-        let bytes = serde_json::to_vec(&(self.room, source, self.actor, data))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        let bytes = serde_json::to_vec(&(self.room, source, &sender, data))?;
+        Ok((sender, format!("{:x}", Sha256::digest(bytes))))
     }
 
     /// Read-only, including during a running turn. A disconnected client can

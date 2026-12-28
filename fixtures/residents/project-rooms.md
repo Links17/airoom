@@ -17,6 +17,16 @@ Receiving a request records its owner. Launching a worker takes a separate, expl
 3. Read `progress` to recover each dispatch ID, trace, ticket, requested model, observation status and evidence. A missing worker acknowledgement and overdue owner delivery are distinct from pending user decisions. Reading never starts a turn or sends a message. An authorized supervisor can call `publish_transition` to record a fixed, deduplicated reply in the original local thread.
 4. Worker output approval permits the existing candidate workflow to proceed. Run `review_resident_bug` against the clean Git candidate with a complete independent report set. Then call `accept_verified` with the expected version, exact event ID, fresh action permission and the trusted checkout. A changed head, pending decision, changed revision or newer check prevents stale signoff. This records local acceptance only. Repository review and release remain separate.
 
+## Recover missed notices on the execution host
+
+A trusted adapter can call `Scheduler::recover_room_notices` on a wake or after reconnecting. Pass the registered workspace, fresh supervisor access for the linked group, the resident ID, explicit permission to publish and the host clock. The caller must hold the live execution lease. A schedule, a dispatch ID and an open chat window do not provide that authority.
+
+The scheduler checks current terminal attempts for that room and resident. Each write rechecks the host, actor permissions, room, original message fingerprint, owner binding, goal revision and latest dispatch. The supervisor can differ from the original author. A changed author or message cannot redirect a reply. A paused room or goal is skipped during discovery. A stale dispatch cannot publish for its successor.
+
+Each returned item pairs a dispatch event ID with a new local message ID or an error. A repeated observation produces no message. An error while writing one notice rolls back its receipt, reply and search index together. Later attempts can still report independently. If a new question invalidates acceptance, the next verification notice may appear again. Earlier replies remain in the thread.
+
+This opt-in operation starts no worker and makes no external delivery. A successful write only records a local thread update. It cannot confirm that the owner received the result or grant acceptance. The ordinary progress read never runs recovery.
+
 ## Read a request after reconnecting
 
 Use `api.readRoomProgress(workspaceId, { room, goal, source, revision })` in the UI client. The desktop command, HTTP handler and SSH forwarding share the same `goal_sync` request. An example request for a synthetic thread follows.

@@ -13,9 +13,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn replay(conn: &Connection, cmd: &Command) -> Result<Option<Receipt>> {
+pub(super) fn replay(conn: &Connection, cmd: &Command, hash: &str) -> Result<Option<Receipt>> {
     let id = cmd.id.to_string();
-    let hash = request_hash(cmd)?;
 
     let row: Option<(String, String)> = conn
         .query_row(
@@ -45,13 +44,17 @@ pub(super) fn replay(conn: &Connection, cmd: &Command) -> Result<Option<Receipt>
     Ok(Some(receipt))
 }
 
-pub(super) fn record(conn: &Connection, cmd: &Command, receipt: &Receipt) -> Result<()> {
+pub(super) fn record(
+    conn: &Connection,
+    cmd: &Command,
+    receipt: &Receipt,
+    hash: &str,
+) -> Result<()> {
     if receipt.id != cmd.id || receipt.goal != cmd.goal {
         return Err(invalid("receipt does not match command id and goal"));
     }
 
     let id = cmd.id.to_string();
-    let hash = request_hash(cmd)?;
     let receipt_json = serde_json::to_string(receipt)
         .map_err(|_| invalid("could not encode goal command receipt"))?;
 
@@ -64,6 +67,15 @@ pub(super) fn record(conn: &Connection, cmd: &Command, receipt: &Receipt) -> Res
     Ok(())
 }
 
-fn request_hash(cmd: &Command) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(cmd)?)))
+pub(super) fn request_hash(cmd: &Command, room: Option<(&str, i64)>) -> Result<String> {
+    let bytes = match room {
+        // The immutable fingerprint already covers room, source ID, actor
+        // and message. Do not let another source reuse its command receipt.
+        Some((fingerprint, revision)) => {
+            serde_json::to_vec(&("room-control-v1", fingerprint, revision, cmd))?
+        }
+        // Preserve existing workspace receipts byte for byte.
+        None => serde_json::to_vec(cmd)?,
+    };
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }

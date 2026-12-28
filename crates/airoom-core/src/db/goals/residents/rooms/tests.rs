@@ -318,3 +318,192 @@ fn recorded_answer_remains_readable_but_is_not_reauthorized_after_disable() {
     assert_eq!(a.receipt(&g.id, "m").unwrap(), Some(history));
     assert_eq!(replies(&db), 2);
 }
+
+mod controls {
+    use super::*;
+    use crate::db::goals::commands::{Change as Action, Command};
+    fn command(db: &WorkspaceDb, change: Action) -> Command {
+        let state = db.goal_frame(None).unwrap().goals.remove(0);
+        Command {
+            id: Uuid::new_v4(),
+            goal: state.snapshot.id,
+            expected_version: state.snapshot.version,
+            expected_control: state.settings.version,
+            change,
+        }
+    }
+
+    #[test]
+    fn room_control_context_is_scoped_across_restart() {
+        let (dir, db, g, ids) = setup();
+        let a = access(&db, &g, &ids);
+        a.receive("m", &g.id, 1, &[ids[0]], 1).unwrap();
+        let cmd = command(
+            &db,
+            Action::AppendContext {
+                text: "Check mobile layout".into(),
+            },
+        );
+        let first = a.control("m", 1, &cmd, ControlGrant::Context).unwrap();
+        assert_eq!(first.version, g.version + 1);
+        drop(db);
+        let db = open(&dir.path().join("test.db"));
+        let mut a = access(&db, &g, &ids);
+        assert_eq!(
+            a.control("m", 1, &cmd, ControlGrant::Context).unwrap(),
+            first
+        );
+        assert!(db.apply_goal_command(&cmd).is_err());
+        let mut altered = cmd.clone();
+        altered.change = Action::AppendContext {
+            text: "other".into(),
+        };
+        assert!(a.control("m", 1, &altered, ControlGrant::Context).is_err());
+        assert_eq!(
+            db.goal_frame(None).unwrap().goals[0].context,
+            ["Check mobile layout"]
+        );
+        assert_eq!(replies(&db), 1);
+        a.member = false;
+        assert!(a.control("m", 1, &cmd, ControlGrant::Context).is_err());
+        a.member = true;
+        a.can_request = false;
+        assert!(a.control("m", 1, &cmd, ControlGrant::Context).is_err());
+        a.can_request = true;
+        a.actor = Some("someone-else");
+        assert!(a.control("m", 1, &cmd, ControlGrant::Context).is_err());
+        a.actor = None;
+        db.goals_mutex()
+            .unwrap()
+            .execute("UPDATE messages SET content='changed' WHERE id='m'", [])
+            .unwrap();
+        assert!(a.control("m", 1, &cmd, ControlGrant::Context).is_err());
+    }
+
+    #[test]
+    fn room_control_rechecks_action_and_source_before_replay() {
+        let (_dir, db, g, ids) = setup();
+        let a = access(&db, &g, &ids);
+        let pause = command(&db, Action::Pause);
+        assert!(a.control("m", 1, &pause, ControlGrant::Pause).is_err());
+        a.receive("m", &g.id, 1, &[ids[0]], 1).unwrap();
+        assert!(a.control("m", 1, &pause, ControlGrant::Cancel).is_err());
+        assert!(a.control("m", 2, &pause, ControlGrant::Pause).is_err());
+        let mut spec = g.spec.clone();
+        spec.title = "other".into();
+        let revise = command(&db, Action::Revise { spec });
+        assert!(a.control("m", 1, &revise, ControlGrant::Context).is_err());
+        let stale = command(&db, Action::Cancel);
+        let first = a.control("m", 1, &pause, ControlGrant::Pause).unwrap();
+        assert_eq!(
+            a.control("m", 1, &pause, ControlGrant::Pause).unwrap(),
+            first
+        );
+        assert!(a.control("m", 1, &stale, ControlGrant::Cancel).is_err());
+        let resume = command(&db, Action::Resume);
+        db.goals_mutex()
+            .unwrap()
+            .execute("UPDATE rooms SET is_paused=1 WHERE id=?1", [a.room])
+            .unwrap();
+        assert!(a.control("m", 1, &pause, ControlGrant::Pause).is_err());
+        assert!(a.control("m", 1, &resume, ControlGrant::Resume).is_err());
+        db.goals_mutex()
+            .unwrap()
+            .execute("UPDATE rooms SET is_paused=0 WHERE id=?1", [a.room])
+            .unwrap();
+        a.control("m", 1, &resume, ControlGrant::Resume).unwrap();
+        let cancel = command(&db, Action::Cancel);
+        let done = a.control("m", 1, &cancel, ControlGrant::Cancel).unwrap();
+        assert_eq!(
+            a.control("m", 1, &cancel, ControlGrant::Cancel).unwrap(),
+            done
+        );
+        assert_eq!(replies(&db), 1);
+    }
+
+    #[test]
+    fn room_control_old_receipt_cannot_survive_rebinding_or_revision() {
+        for revise in [true, false] {
+            let (_dir, db, g, ids) = setup();
+            let a = access(&db, &g, &ids);
+            a.receive("m", &g.id, 1, &[ids[0]], 1).unwrap();
+            let cmd = command(
+                &db,
+                Action::AppendContext {
+                    text: "note".into(),
+                },
+            );
+            let first = a.control("m", 1, &cmd, ControlGrant::Context).unwrap();
+            if revise {
+                let mut spec = g.spec.clone();
+                spec.title = "revised".into();
+                db.revise_goal(&g.id, first.version, spec).unwrap();
+            } else {
+                let unbound = db
+                    .set_goal_room(&g.id, first.version, a.room, false)
+                    .unwrap();
+                db.set_goal_room(&g.id, unbound.version, a.room, true)
+                    .unwrap();
+            }
+            assert!(a.control("m", 1, &cmd, ControlGrant::Context).is_err());
+            assert!(a
+                .control("m", 1, &command(&db, Action::Pause), ControlGrant::Pause)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn room_control_concurrent_retry_is_bound_to_exact_source() {
+        let (dir, db, g, ids) = setup();
+        db.insert_message(&Message {
+            id: "n".into(),
+            room_id: g.rooms[0].clone(),
+            sender_kind: SenderKind::User,
+            sender_id: None,
+            sender_name: "User".into(),
+            content: "Test request".into(),
+            tool_calls: vec![],
+            attachments: vec![],
+            reply_to_id: None,
+            created_at: "2026-01-01T01:00:00Z".into(),
+        })
+        .unwrap();
+
+        let a = access(&db, &g, &ids);
+        for source in ["m", "n"] {
+            a.receive(source, &g.id, 1, &[ids[0]], 1).unwrap();
+        }
+        let other = open(&dir.path().join("test.db"));
+        let cmd = command(
+            &db,
+            Action::AppendContext {
+                text: "once".into(),
+            },
+        );
+        let barrier = std::sync::Barrier::new(2);
+        let send = |db: &WorkspaceDb| {
+            let room = access(db, &g, &ids);
+            barrier.wait();
+            room.control("m", 1, &cmd, ControlGrant::Context).unwrap()
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| send(&db));
+            let second = scope.spawn(|| send(&other));
+            assert_eq!(first.join().unwrap(), second.join().unwrap());
+        });
+        assert!(a.control("n", 1, &cmd, ControlGrant::Context).is_err());
+        let plain = command(
+            &db,
+            Action::AppendContext {
+                text: "workspace".into(),
+            },
+        );
+        let receipt = db.apply_goal_command(&plain).unwrap();
+        assert!(a.control("m", 1, &plain, ControlGrant::Context).is_err());
+        assert_eq!(other.apply_goal_command(&plain).unwrap(), receipt);
+        assert_eq!(
+            db.goal_frame(None).unwrap().goals[0].context,
+            ["once", "workspace"]
+        );
+    }
+}

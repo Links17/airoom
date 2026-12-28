@@ -31,6 +31,14 @@ The reply contains the source acknowledgement and owner, then an ordered list of
 
 Reading this projection opens SQLite read-only and cannot retry work, acknowledge an output or start a conversation. The API is available to clients. An interactive room card and its action permissions are separate work.
 
+## Control a goal from the original request
+
+A trusted adapter can call `Access::control` with the original message ID, its goal revision, a versioned command and a fresh `ControlGrant`. Check the authenticated requester's permission for the exact action every time. Never infer the grant from message text, the submitted command or a previous approval. The supported actions append context, pause a goal, resume a goal or cancel it. None authorizes a scope change, a retry, a decision or a tool invocation.
+
+Use the same command ID and payload when the reply is lost. The host checks membership, the source fingerprint, room binding, revision and action permission under the same transaction as command replay. An identical retry returns the original receipt without reapplying the action. Another source cannot use that ID, even with identical text. A command sent directly through the workspace uses a separate scope.
+
+Pausing the goal leaves the room available for a resume command. Pausing the room itself prevents all writes through that room, including retries, until the room is active again. The existing workspace controls remain independent. This host API does not expose a new remote action or chat button.
+
 ## Verification
 
 Run `cargo test --offline --locked -p airoom-core --lib room`. These tests use temporary SQLite databases, synthetic user messages and local replies. They exercise contention between independent connections, transaction rollback, reconnects, changed messages, roster changes, revoked access, revision changes and room detachment.

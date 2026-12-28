@@ -67,7 +67,16 @@ impl Scheduler<'_> {
         }
         let goal = host.goal_snapshot(&job.goal, None)?;
         let _active = Active::begin(permit.id)?;
-        self.transition(host, permit, Phase::Running, Some(attempt.trace_id()), None)?;
+        self.transition(
+            host,
+            permit,
+            Phase::Running,
+            Some(TracePin {
+                current: attempt.trace_id(),
+                previous: None,
+            }),
+            None,
+        )?;
         execution::run_recorded(host, &goal, transport, attempt, input, cancel).await
     }
 }

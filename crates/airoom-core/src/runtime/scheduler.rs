@@ -8,6 +8,8 @@ mod graph;
 mod launch;
 mod ledger;
 mod pins;
+mod resident;
+pub use resident::ResidentTask;
 mod resources;
 #[cfg(test)]
 mod tests;
@@ -117,6 +119,10 @@ pub enum State {
     Aborted {
         ticket: Uuid,
     },
+    Replaced {
+        ticket: Uuid,
+        successor: String,
+    },
     Split {
         ticket: Uuid,
         children: Vec<String>,
@@ -160,6 +166,11 @@ pub struct Settlement {
 pub enum Outcome {
     Complete { digest: String, retain: bool },
     Aborted,
+}
+
+struct TracePin<'a> {
+    current: &'a str,
+    previous: Option<&'a str>,
 }
 
 pub struct Scheduler<'a> {
@@ -288,11 +299,16 @@ impl Scheduler<'_> {
         let mut held = Vec::new();
         let mut done = BTreeSet::new();
         let mut budget = self.budget.clone();
-        // Splits append children in the same workspace. Reverse sequence
+        // Splits and retries append children in the same workspace. Reverse sequence
         // resolves nested joins without recursion or inventing evidence.
         for e in entries.iter().rev() {
             let j = &e.job;
             match e.state {
+                State::Replaced { ref successor, .. }
+                    if done.contains(&(&j.workspace, &j.goal, j.revision, successor)) =>
+                {
+                    done.insert((&j.workspace, &j.goal, j.revision, &j.unit.id));
+                }
                 State::Split { ref children, .. }
                     if children.iter().all(|child| {
                         done.contains(&(&j.workspace, &j.goal, j.revision, child))
@@ -364,7 +380,7 @@ impl Scheduler<'_> {
         host: &WorkspaceDb,
         p: &Permit,
         next: Phase,
-        trace: Option<&str>,
+        trace: Option<TracePin<'_>>,
         binding: Option<&crate::db::goals::leases::Lease>,
     ) -> Result<()> {
         let owner = check_host(self.runtime, &p.job.workspace, host)?;
@@ -392,9 +408,12 @@ impl Scheduler<'_> {
             checkout::require_ready(&tx, p, binding)?;
         }
         if let Some(trace) = trace {
+            if let Some(previous) = trace.previous {
+                resident::link(&tx, p, previous)?;
+            }
             tx.execute(
                 "INSERT INTO admission_traces(ticket,trace) VALUES(?1,?2)",
-                params![p.id.to_string(), trace],
+                params![p.id.to_string(), trace.current],
             )?;
         }
         ledger::save(
@@ -428,11 +447,18 @@ impl Scheduler<'_> {
         launch::check_exit(p.id)?;
         checkout::require_released(&tx, p)?;
         if let Some(trace) = ledger::trace(&tx, p.id)? {
-            let completion = host
+            let attempt = host
                 .goal_attempts(&p.job.goal, p.job.revision)?
                 .into_iter()
-                .find(|a| a.pin.trace == trace)
-                .and_then(|a| a.completion);
+                .find(|a| a.pin.trace == trace);
+            if attempt.is_none()
+                && phase == Phase::Unconfirmed
+                && outcome == Outcome::Aborted
+                && p.job.unit.role == Role::Retry
+            {
+                resident::undo_unclaimed(&tx, p)?;
+            }
+            let completion = attempt.and_then(|a| a.completion);
             if completion.is_none() && phase != Phase::Unconfirmed {
                 return Err(invalid("first reconcile missing scheduled receipt"));
             }

@@ -414,45 +414,7 @@ fn invalid_resource_keys_and_out_of_scope_outputs_reject_the_whole_submission() 
 
 #[tokio::test]
 async fn scheduled_execution_pins_once_and_keeps_capacity_until_receipt_and_handoff() {
-    use crate::execution::{
-        Attempt, Failure, Observation, Operation, Policy, Probe, Reply, Route, Routes,
-        TextTransport,
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio_util::sync::CancellationToken;
-    struct Worker(tokio::sync::Notify, AtomicUsize);
-    fn observe(route: &Route) -> Observation {
-        Observation {
-            route: Some(route.clone()),
-            mcp: false,
-            simulated: false,
-            tools: vec![],
-        }
-    }
-    #[async_trait::async_trait]
-    impl TextTransport for Worker {
-        async fn probe(
-            &self,
-            p: Probe<'_>,
-            _: &CancellationToken,
-        ) -> std::result::Result<Observation, Failure> {
-            self.1.fetch_add(1, Ordering::SeqCst);
-            Ok(observe(p.route))
-        }
-        async fn generate(
-            &self,
-            a: &Attempt,
-            _: &str,
-            _: &CancellationToken,
-        ) -> std::result::Result<Reply, Failure> {
-            self.0.notified().await;
-            Ok(Reply {
-                observed: observe(a.requested()),
-                text: "synthetic".into(),
-                usage: Default::default(),
-            })
-        }
-    }
+    use scheduled_fixture::*;
     let (dir, rt) = setup();
     let a = Project::open(&rt, dir.path(), "a");
     let mut limits = budget();
@@ -462,24 +424,7 @@ async fn scheduled_execution_pins_once_and_keeps_capacity_until_receipt_and_hand
     a.add(&mut s, &jobs(2, Role::Worker));
     let permit = s.reserve(&[a.route()]).unwrap().unwrap();
     let pin = |profile: &str| {
-        let r = |name: &str| Route {
-            provider: "fixture".into(),
-            model: name.into(),
-            profile: profile.into(),
-        };
-        let policy = Policy::new(
-            a.workspace.clone(),
-            1,
-            Routes {
-                plan: r("plan"),
-                architecture: r("architecture"),
-                implement: r("writer"),
-                review: r("review"),
-                critique: r("critique"),
-            },
-        )
-        .unwrap();
-        policy
+        policy(&a, profile)
             .pin_goal(
                 &a.goal,
                 &a.workspace,
@@ -632,3 +577,66 @@ fn retire_reference_waits_for_queued_and_held_refs() {
 }
 
 mod checkout_tests;
+
+mod scheduled_fixture {
+    use super::*;
+    pub(super) use crate::execution::{
+        Attempt, Failure, Observation, Operation, Policy, Probe, Reply, Route, Routes,
+        TextTransport,
+    };
+    pub(super) use std::sync::atomic::{AtomicUsize, Ordering};
+    pub(super) use tokio_util::sync::CancellationToken;
+    pub(super) struct Worker(pub(super) tokio::sync::Notify, pub(super) AtomicUsize);
+    fn observe(route: &Route) -> Observation {
+        Observation {
+            route: Some(route.clone()),
+            mcp: false,
+            simulated: false,
+            tools: vec![],
+        }
+    }
+    #[async_trait::async_trait]
+    impl TextTransport for Worker {
+        async fn probe(
+            &self,
+            p: Probe<'_>,
+            _: &CancellationToken,
+        ) -> std::result::Result<Observation, Failure> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(observe(p.route))
+        }
+        async fn generate(
+            &self,
+            a: &Attempt,
+            _: &str,
+            _: &CancellationToken,
+        ) -> std::result::Result<Reply, Failure> {
+            self.0.notified().await;
+            Ok(Reply {
+                observed: observe(a.requested()),
+                text: "synthetic".into(),
+                usage: Default::default(),
+            })
+        }
+    }
+    pub(super) fn policy(a: &Project, profile: &str) -> Policy {
+        let r = |name: &str| Route {
+            provider: "fixture".into(),
+            model: name.into(),
+            profile: profile.into(),
+        };
+        Policy::new(
+            a.workspace.clone(),
+            1,
+            Routes {
+                plan: r("plan"),
+                architecture: r("architecture"),
+                implement: r("writer"),
+                review: r("review"),
+                critique: r("critique"),
+            },
+        )
+        .unwrap()
+    }
+}
+mod resident_tests;

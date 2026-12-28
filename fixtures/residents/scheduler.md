@@ -22,7 +22,7 @@ Call `AppRuntime::goal_scheduler` with a `Budget`. All connections using this gl
 
 ## Current integration boundary
 
-Text execution is available through the scheduler API. The existing resident launch paths are not automatically converted to scheduled execution. The supervised checkout path supports local Git and registered lease providers. Real mount inspection and physical garbage collection remain outside this API. The host must never manufacture cleanup evidence from a timeout. No real mount or device is required by the scheduler tests.
+Text execution is available through the scheduler API. Hosts opt in to scheduled engineering dispatch explicitly. Older direct entry points do not reserve capacity automatically. The supervised checkout path supports local Git and registered lease providers. Real mount inspection and physical garbage collection remain outside this API. The host must never manufacture cleanup evidence from a timeout. No real mount or device is required by the scheduler tests.
 
 Run the isolated checks with `cargo test --locked --offline -p airoom-core --lib runtime::scheduler`. The tests simulate reservations for 30 workers and 20 verifiers across projects, a nested 51st request, process and scheduler restarts, resource conflicts, rollback, failed unmounts and a real recorded attempt using an in-process transport.
 
@@ -35,3 +35,11 @@ For a provider-backed job, reserve at least one workspace seat in `mounts` and a
 3. Stop the writer, preserve its evidence and confirm exports. Call `release_checkout` with supervisor proof. The scheduler checks that the provider retired the same lease and removed the directory. A dirty, locked or missing checkout must be inspected. A failed release keeps its charge. Settle separately after confirming actual unmounts.
 4. On interruption, inspect `checkout_status`. Fence the old process and its operations before recording `Unconfirmed` with the current host. Each successor must do this itself. Use `reconcile_checkout` to recover a lost lease or release acknowledgement. If acquisition left no lease record, inspect the pool for partial allocations and supply explicit cleanup evidence. No retry is implied by an empty database lookup.
 5. Use immutable generation-specific keys in `refs`. Calling `retire_reference` commits a permanent tombstone only when this ledger has no queued, held or retained consumer. Submissions and splits cannot reuse the retired key. This operation never deletes files. Physical collection also requires checking external pins, pending exports and actual provider state.
+
+## Engineering residents
+
+For a text writer, call `dispatch_resident` with a fresh worker ticket, approved job, project policy and local transport. The existing mission, binding, supervisor and writer checks still apply. The scheduler pins the same trace used by the workspace claim before provider execution. Neither a refused claim nor a missing receipt frees the ticket. Inspect the ledger and workspace independently, then mark an interrupted attempt unconfirmed before aborting it with cleanup proof.
+
+Submit a replacement only after the previous worker is confirmed stopped and its ticket is settled as aborted. Append a new unit with a new ID and the retry role. Preserve the previous declarations, including dependencies, exclusive locks and pool. Supply the supervisor's replacement proof. A successful retry satisfies dependents of the original unit. If the replacement never acquired a workspace claim, reconciling and aborting that unclaimed retry restores the previous link for a new attempt.
+
+Do not mix scheduled and direct dispatch for the same resource pool. The scheduler does not automatically intercept existing direct calls or grant permissions for reviewed patch application.

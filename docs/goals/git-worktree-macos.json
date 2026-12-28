@@ -1,0 +1,419 @@
+{
+  "experiment": "links17-airoom-git-worktree-half",
+  "ok": true,
+  "layerfs_measured": false,
+  "defaults_changed": false,
+  "fixture": {
+    "name": "airoom-git-half",
+    "rust_edition": "2021",
+    "node": "stdlib-only",
+    "asset": "icon.bin-v1"
+  },
+  "source_sha": "d4049acb52de661fb0cb471b985fd26fd4633655",
+  "source_sha_unchanged": true,
+  "cache_policy": {
+    "clean": "cargo target inside each worktree",
+    "cache": "shared CARGO_TARGET_DIR in the run temp dir",
+    "cargo_home": "redirected into the run temp dir",
+    "network": "none; cargo --offline"
+  },
+  "host": {
+    "os": "Darwin",
+    "release": "25.5.0",
+    "machine": "arm64",
+    "cpu": "Apple M1 Pro",
+    "cpu_count": 10,
+    "python": "3.9.6",
+    "filesystem": "apfs",
+    "disk_free_bytes": 158554402816,
+    "memory": {
+      "total": 34359738368,
+      "available": null
+    }
+  },
+  "toolchain": {
+    "git": {
+      "present": true,
+      "version": "git version 2.50.1 (Apple Git-155)"
+    },
+    "rustc": {
+      "present": true,
+      "version": "rustc 1.89.0 (29483883e 2025-08-04)"
+    },
+    "cargo": {
+      "present": true,
+      "version": "cargo 1.89.0 (c24e10642 2025-06-23)"
+    },
+    "node": {
+      "present": true,
+      "version": "v24.0.1"
+    }
+  },
+  "samples": 3,
+  "prepare_base_s": 0.095645,
+  "refresh_prepared_base_s": 0.040139,
+  "refresh_ok": true,
+  "prime_cold": {
+    "clean": {
+      "valid": true,
+      "metrics": {
+        "add_s": 0.022051,
+        "first_check_s": 0.206701,
+        "incremental_build_s": 0.100926,
+        "checkpoint_s": 0.036465,
+        "recovery_s": 0.023208,
+        "cleanup_s": 0.015576,
+        "total_s": 0.408027
+      },
+      "skipped": []
+    },
+    "cache": {
+      "valid": true,
+      "metrics": {
+        "add_s": 0.02207,
+        "first_check_s": 0.185352,
+        "incremental_build_s": 0.100249,
+        "checkpoint_s": 0.033879,
+        "recovery_s": 0.023695,
+        "cleanup_s": 0.01292,
+        "total_s": 0.380061
+      },
+      "skipped": []
+    }
+  },
+  "modes": {
+    "clean": {
+      "runs": 3,
+      "valid": 3,
+      "summary": {
+        "add_s": {
+          "n": 3,
+          "median": 0.021833,
+          "p95": 0.022121,
+          "max": 0.022121
+        },
+        "first_check_s": {
+          "n": 3,
+          "median": 0.188751,
+          "p95": 0.189797,
+          "max": 0.189797
+        },
+        "incremental_build_s": {
+          "n": 3,
+          "median": 0.100562,
+          "p95": 0.101061,
+          "max": 0.101061
+        },
+        "checkpoint_s": {
+          "n": 3,
+          "median": 0.033801,
+          "p95": 0.033836,
+          "max": 0.033836
+        },
+        "recovery_s": {
+          "n": 3,
+          "median": 0.023545,
+          "p95": 0.023871,
+          "max": 0.023871
+        },
+        "cleanup_s": {
+          "n": 3,
+          "median": 0.015378,
+          "p95": 0.015418,
+          "max": 0.015418
+        },
+        "total_s": {
+          "n": 3,
+          "median": 0.387081,
+          "p95": 0.387804,
+          "max": 0.387804
+        }
+      },
+      "raw": [
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.021797,
+            "first_check_s": 0.189797,
+            "incremental_build_s": 0.100508,
+            "checkpoint_s": 0.033801,
+            "recovery_s": 0.023545,
+            "cleanup_s": 0.015378,
+            "total_s": 0.387804
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 1059906,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87048192
+        },
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.021833,
+            "first_check_s": 0.188751,
+            "incremental_build_s": 0.100562,
+            "checkpoint_s": 0.033715,
+            "recovery_s": 0.023871,
+            "cleanup_s": 0.015418,
+            "total_s": 0.387081
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 1059906,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87048192
+        },
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.022121,
+            "first_check_s": 0.187122,
+            "incremental_build_s": 0.101061,
+            "checkpoint_s": 0.033836,
+            "recovery_s": 0.023291,
+            "cleanup_s": 0.015264,
+            "total_s": 0.385623
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 1059906,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87048192
+        }
+      ]
+    },
+    "cache": {
+      "runs": 3,
+      "valid": 3,
+      "summary": {
+        "add_s": {
+          "n": 3,
+          "median": 0.024288,
+          "p95": 0.025061,
+          "max": 0.025061
+        },
+        "first_check_s": {
+          "n": 3,
+          "median": 0.17555,
+          "p95": 0.183837,
+          "max": 0.183837
+        },
+        "incremental_build_s": {
+          "n": 3,
+          "median": 0.111693,
+          "p95": 0.113915,
+          "max": 0.113915
+        },
+        "checkpoint_s": {
+          "n": 3,
+          "median": 0.039904,
+          "p95": 0.040758,
+          "max": 0.040758
+        },
+        "recovery_s": {
+          "n": 3,
+          "median": 0.029542,
+          "p95": 0.030101,
+          "max": 0.030101
+        },
+        "cleanup_s": {
+          "n": 3,
+          "median": 0.01403,
+          "p95": 0.014667,
+          "max": 0.014667
+        },
+        "total_s": {
+          "n": 3,
+          "median": 0.400135,
+          "p95": 0.407053,
+          "max": 0.407053
+        }
+      },
+      "raw": [
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.021994,
+            "first_check_s": 0.162836,
+            "incremental_build_s": 0.10596,
+            "checkpoint_s": 0.036806,
+            "recovery_s": 0.026067,
+            "cleanup_s": 0.01403,
+            "total_s": 0.369646
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 153,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87064576
+        },
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.024288,
+            "first_check_s": 0.17555,
+            "incremental_build_s": 0.113915,
+            "checkpoint_s": 0.039904,
+            "recovery_s": 0.029542,
+            "cleanup_s": 0.014667,
+            "total_s": 0.400135
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 153,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87113728
+        },
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.025061,
+            "first_check_s": 0.183837,
+            "incremental_build_s": 0.111693,
+            "checkpoint_s": 0.040758,
+            "recovery_s": 0.030101,
+            "cleanup_s": 0.013189,
+            "total_s": 0.407053
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 153,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87113728
+        }
+      ]
+    }
+  },
+  "isolation": {
+    "ok": true,
+    "peers_unchanged": true,
+    "leaked": false
+  },
+  "concurrency": [
+    {
+      "requested": 1,
+      "kind": "measured",
+      "ran": true,
+      "parallel": false,
+      "seconds": 0.388166,
+      "valid": 1,
+      "of": 1,
+      "need_disk_bytes": 83886080,
+      "need_mem_bytes": 134217728,
+      "disk_ok": true,
+      "mem_ok": true,
+      "mem_known": false
+    },
+    {
+      "requested": 10,
+      "kind": "simulated_admission",
+      "ran": false,
+      "reason": "concurrency_cap",
+      "need_disk_bytes": 838860800,
+      "need_mem_bytes": 1342177280,
+      "disk_ok": true,
+      "mem_ok": false,
+      "mem_known": false
+    },
+    {
+      "requested": 25,
+      "kind": "simulated_admission",
+      "ran": false,
+      "reason": "concurrency_cap",
+      "need_disk_bytes": 2097152000,
+      "need_mem_bytes": 3355443200,
+      "disk_ok": true,
+      "mem_ok": false,
+      "mem_known": false
+    },
+    {
+      "requested": 50,
+      "kind": "simulated_admission",
+      "ran": false,
+      "reason": "concurrency_cap",
+      "need_disk_bytes": 4194304000,
+      "need_mem_bytes": 6710886400,
+      "disk_ok": true,
+      "mem_ok": false,
+      "mem_known": false
+    }
+  ],
+  "shared_cache_bytes": 1269052,
+  "child_rss_bytes": 87113728,
+  "unsupported": [
+    {
+      "case": "layerfs",
+      "reason": "not measured; no LayerFS command is invented or run"
+    },
+    {
+      "case": "interrupted_mount",
+      "reason": "git worktree has no mount step; not treated as a pass"
+    },
+    {
+      "case": "filesystem_watcher",
+      "reason": "no watcher is started; incremental time is cargo only"
+    },
+    {
+      "case": "second_os",
+      "reason": "this process records only Darwin"
+    }
+  ],
+  "adoption": {
+    "host": "Darwin",
+    "workload": "synthetic-rust-node-mobile",
+    "decision": "no-adoption-change",
+    "git_fallback": "keep Git worktrees; this run does not change defaults",
+    "break_even_reuse_count_cache_vs_clean": null,
+    "correctness_blockers": [],
+    "note": "Break-even is cache-aware Git versus clean Git only. LayerFS was not measured."
+  },
+  "limitations": [
+    "Child RSS is process-wide ru_maxrss (Linux KiB converted to bytes; macOS bytes), not a cgroup peak.",
+    "macOS available memory is not read, so concurrency above 1 stays a simulated admission there.",
+    "disk_delta_bytes omits the shared cargo cache; see shared_cache_bytes.",
+    "kind=simulated_admission rows were not executed. Failed checks are excluded from medians."
+  ]
+}

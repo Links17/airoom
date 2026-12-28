@@ -60,6 +60,50 @@ export function listenGoals(workspace: string, refresh: () => void) {
   return () => { listeners.delete(wake); };
 }
 
+function count(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function hasEnvelope(frame: Frame): boolean {
+  return !!frame?.cursor && typeof frame.cursor.stream === 'string' && !!frame.cursor.stream &&
+    count(frame.cursor.seq) && count(frame.now_ms) && typeof frame.reset === 'boolean' &&
+    typeof frame.can_control === 'boolean' && Array.isArray(frame.events) && Array.isArray(frame.goals) &&
+    ['available', 'headless', 'embedded', 'unconfirmed'].includes(frame.authority);
+}
+
+// Rust returns one current state per distinct changed goal, even when
+// several retained events refer to it. A gap must never consume a cursor.
+function complete(frame: Frame, cursor: Cursor | null, prior: Map<string, Goal>): boolean {
+  const expected = new Map<string, number>();
+  if (frame.reset) {
+    if (frame.events.length) return false;
+  } else {
+    if (!cursor || frame.cursor.stream !== cursor.stream ||
+        frame.cursor.seq - cursor.seq !== frame.events.length) return false;
+    for (const [i, event] of frame.events.entries()) {
+      if (event?.seq !== cursor.seq + i + 1 || !count(event.version)) return false;
+      expected.set(event.goal, Math.max(expected.get(event.goal) ?? 0, event.version));
+    }
+  }
+  const ids = new Set<string>();
+  for (const goal of frame.goals) {
+    if (!goal || typeof goal.id !== 'string' || !goal.id || ids.has(goal.id) ||
+        !count(goal.version) || !count(goal.revision) || !count(goal.control_version) ||
+        !Array.isArray(goal.prompts) || goal.prompts.some(p =>
+          !p || typeof p.id !== 'string' || !p.id || typeof p.question !== 'string' ||
+          !count(p.criterion) || (p.expires_ms !== null && !count(p.expires_ms)))) return false;
+    if (!frame.reset) {
+      const version = expected.get(goal.id);
+      const last = prior.get(goal.id);
+      if (version === undefined || goal.version < version ||
+          (last && (goal.version < last.version || goal.revision < last.revision))) return false;
+      expected.delete(goal.id);
+    }
+    ids.add(goal.id);
+  }
+  return expected.size === 0;
+}
+
 export function createGoalSync(
   read: (after: Cursor | null, signal: AbortSignal) => Promise<Frame>,
   publish: (snapshot: View) => void,
@@ -71,38 +115,41 @@ export function createGoalSync(
   let queued = false;
   let inFlight: Promise<void> | null = null;
   let cursor: Cursor | null = null;
-  const goals = new Map<string, Goal>();
+  let goals = new Map<string, Goal>();
   let previousAccess: boolean | null = null;
   const issued = new Set<string>();
 
   function apply(frame: Frame): void {
-    if (frame.reset) goals.clear();
-    for (const goal of frame.goals) goals.set(goal.id, goal);
+    const next = frame.reset ? new Map<string, Goal>() : new Map(goals);
+    for (const goal of frame.goals) next.set(goal.id, goal);
 
-    const sorted = Array.from(goals.values())
+    const sorted = Array.from(next.values())
       .map(goal => ({
         ...goal,
         prompts: frame.can_control ? goal.prompts.filter(p => p.expires_ms === null || p.expires_ms > frame.now_ms) : [],
       }))
       .sort((a, b) => a.id.localeCompare(b.id));
 
-    const newPrompts: Prompt[] = [];
+    const fresh = new Map<string, Prompt>();
     if (frame.can_control) {
       for (const goal of sorted) {
         for (const prompt of goal.prompts) {
-          if (issued.has(prompt.id)) continue;
-          issued.add(prompt.id);
-          newPrompts.push(prompt);
+          if (!issued.has(prompt.id)) fresh.set(prompt.id, prompt);
         }
       }
     }
 
     publish({
       goals: sorted,
-      newPrompts,
+      newPrompts: Array.from(fresh.values()),
       authority: frame.authority,
       can_control: frame.can_control,
     });
+    // A rejected publication must not consume a prompt or mutate the cache.
+    for (const id of fresh.keys()) issued.add(id);
+    goals = next;
+    previousAccess = frame.can_control;
+    cursor = frame.cursor;
   }
 
   async function drain(): Promise<void> {
@@ -119,9 +166,6 @@ export function createGoalSync(
             controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
           });
           frame = await Promise.race([read(cursor, controller.signal), cancelled]);
-          if (!frame?.cursor || !Array.isArray(frame.events) || !Array.isArray(frame.goals)) {
-            throw new Error('Invalid goal frame');
-          }
         } catch {
           if (!stopped) onError();
           continue;
@@ -130,29 +174,40 @@ export function createGoalSync(
           active = undefined;
         }
         if (stopped) return;
+        if (!hasEnvelope(frame)) {
+          cursor = null;
+          onError();
+          continue;
+        }
         if (!frame.reset && previousAccess !== null && previousAccess !== frame.can_control) {
           // Do not carry privileged fields across a reconnect with different access.
           goals.clear();
           cursor = null;
           previousAccess = null;
-          publish({ goals: [], newPrompts: [], authority: frame.authority, can_control: false });
+          // Never roll back a revocation. Read one full projection even if
+          // the observer cannot render the intermediate empty view.
           queued = true;
+          try {
+            publish({ goals: [], newPrompts: [], authority: frame.authority, can_control: false });
+          } catch {
+            onError();
+          }
           continue;
         }
         // A quiet heartbeat can carry a changed authority or a newly expired
         // question. Only discard a repeated event batch or an older delta.
         if (!frame.reset && cursor && frame.cursor.stream === cursor.stream &&
             (frame.cursor.seq < cursor.seq || (frame.cursor.seq === cursor.seq && frame.events.length))) continue;
-        if (!frame.reset && (!cursor || frame.cursor.stream !== cursor.stream ||
-            frame.cursor.seq - cursor.seq !== frame.events.length ||
-            frame.events.some((event, i) => event.seq !== cursor!.seq + i + 1))) {
+        if (!complete(frame, cursor, goals)) {
           cursor = null;
           onError();
           continue;
         }
-        previousAccess = frame.can_control;
-        apply(frame);
-        cursor = frame.cursor;
+        try {
+          apply(frame);
+        } catch {
+          onError();
+        }
       }
     } finally {
       inFlight = null;

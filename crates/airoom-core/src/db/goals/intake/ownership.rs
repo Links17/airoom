@@ -120,7 +120,7 @@ pub(in crate::db::goals) fn allow_effect(db: &Connection, report: &str) -> Resul
     }
 }
 
-fn route(db: &Connection, goal: &str) -> Result<Route> {
+pub(in crate::db::goals) fn route(db: &Connection, goal: &str) -> Result<Route> {
     let (epoch, phase) = current(db, goal)?.ok_or_else(|| invalid("missing report owner"))?;
     let snapshot = load_snapshot(db, goal, None)?;
     let candidate:Option<String>=db.query_row(

@@ -23,6 +23,7 @@ pub struct Page {
     pub items: Vec<Assignment>,
 }
 pub enum Scan {
+    Report(super::AssignedReport),
     Page(Page),
     Failed(SourceFailure),
 }

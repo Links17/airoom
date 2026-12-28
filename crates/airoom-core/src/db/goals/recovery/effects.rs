@@ -123,58 +123,9 @@ impl WorkspaceDb {
         let mut db = self.goals_mutex()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.require_intake_host(&tx)?;
-        require_report(&tx, access, request.report)?;
-        let (kind, dest) = request.target.parts();
-        if dest.is_nil()
-            || !grant.is_some_and(|g| g.approved == request && g.audience == access.audience)
-            || !super::super::intake::ownership::allow_effect(&tx, request.report)?
-        {
-            tx.execute(
-                "INSERT INTO goal_effect_denials(report,kind) VALUES(?1,?2) ON CONFLICT DO NOTHING",
-                params![request.report, kind],
-            )?;
-            tx.commit()?;
-            return Ok(Claim::Denied);
-        }
-        let operation = Uuid::new_v4();
-        let inserted = tx.execute(
-            "INSERT INTO goal_report_effects(operation,report,kind,destination,digest)
-            VALUES(?1,?2,?3,?4,?5) ON CONFLICT(report,kind) DO NOTHING",
-            params![
-                operation.to_string(),
-                request.report,
-                kind,
-                dest.to_string(),
-                request.digest.as_slice()
-            ],
-        )?;
-        if inserted == 1 {
-            tx.commit()?;
-            return Ok(Claim::Execute(operation));
-        }
-        let prior: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT operation,object FROM goal_report_effects
-            WHERE report=?1 AND kind=?2 AND destination=?3 AND digest=?4",
-                params![
-                    request.report,
-                    kind,
-                    dest.to_string(),
-                    request.digest.as_slice()
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (op, object) =
-            prior.ok_or_else(|| invalid("report action already bound to different intent"))?;
-        let operation = Uuid::parse_str(&op).map_err(|_| invalid("invalid operation"))?;
-        match object {
-            None => Ok(Claim::Reconcile(operation)),
-            Some(id) => Ok(Claim::Finished {
-                operation,
-                object: Uuid::parse_str(&id).map_err(|_| invalid("invalid external object"))?,
-            }),
-        }
+        let result = claim_in(&tx, access, request, grant)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     /// Reconciliation can record a late receipt after intake was disabled.
@@ -205,5 +156,66 @@ impl WorkspaceDb {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+/// Used by authorized host workflows that must atomically bind the original
+/// operation to a durable local handoff.
+pub(in crate::db::goals) fn claim_in(
+    tx: &rusqlite::Transaction<'_>,
+    access: &ShadowAccess<'_>,
+    request: Intent<'_>,
+    grant: Option<&Grant<'_>>,
+) -> Result<Claim> {
+    require_report(tx, access, request.report)?;
+    let (kind, dest) = request.target.parts();
+    if dest.is_nil()
+        || !grant.is_some_and(|g| g.approved == request && g.audience == access.audience)
+        || !super::super::intake::ownership::allow_effect(tx, request.report)?
+    {
+        tx.execute(
+            "INSERT INTO goal_effect_denials(report,kind) VALUES(?1,?2) ON CONFLICT DO NOTHING",
+            params![request.report, kind],
+        )?;
+
+        return Ok(Claim::Denied);
+    }
+    let operation = Uuid::new_v4();
+    let inserted = tx.execute(
+        "INSERT INTO goal_report_effects(operation,report,kind,destination,digest)
+            VALUES(?1,?2,?3,?4,?5) ON CONFLICT(report,kind) DO NOTHING",
+        params![
+            operation.to_string(),
+            request.report,
+            kind,
+            dest.to_string(),
+            request.digest.as_slice()
+        ],
+    )?;
+    if inserted == 1 {
+        return Ok(Claim::Execute(operation));
+    }
+    let prior: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT operation,object FROM goal_report_effects
+            WHERE report=?1 AND kind=?2 AND destination=?3 AND digest=?4",
+            params![
+                request.report,
+                kind,
+                dest.to_string(),
+                request.digest.as_slice()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (op, object) =
+        prior.ok_or_else(|| invalid("report action already bound to different intent"))?;
+    let operation = Uuid::parse_str(&op).map_err(|_| invalid("invalid operation"))?;
+    match object {
+        None => Ok(Claim::Reconcile(operation)),
+        Some(id) => Ok(Claim::Finished {
+            operation,
+            object: Uuid::parse_str(&id).map_err(|_| invalid("invalid external object"))?,
+        }),
     }
 }

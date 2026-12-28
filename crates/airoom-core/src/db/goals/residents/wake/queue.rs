@@ -74,6 +74,7 @@ impl WorkspaceDb {
             return Ok(false);
         };
         Ok(enabled(&tx, &s, now)?
+            && report::eligible(&tx, goal, &s)?
             && current(&tx, owner, goal)?.is_some_and(|p| p.initial && p.eligible))
     }
     pub(crate) fn acknowledge_update(
@@ -120,6 +121,7 @@ pub(in crate::db::goals::residents) fn claim(
     };
     let s = load(db, job.owner)?.ok_or_else(|| invalid("assignment owner missing"))?;
     if !eligible
+        || !report::eligible(db, &goal.id, &s)?
         || id != job.owner.to_string()
         || !enabled(
             db,

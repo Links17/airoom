@@ -4,6 +4,7 @@ mod dispatch;
 mod mission;
 pub mod rooms;
 mod store;
+pub mod triage;
 pub mod wake;
 
 use super::{load_snapshot, WorkspaceDb};
@@ -19,7 +20,8 @@ pub(super) fn migrate(conn: &rusqlite::Connection) -> crate::error::Result<()> {
     wake::migrate(conn)?;
     store::migrate(conn)?;
     dispatch::migrate(conn)?;
-    rooms::migrate(conn)
+    rooms::migrate(conn)?;
+    triage::migrate(conn)
 }
 
 /// Constructed by the host, never deserialized from a model or imported text.

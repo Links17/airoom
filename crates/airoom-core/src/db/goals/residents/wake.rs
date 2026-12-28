@@ -3,6 +3,7 @@
 //! Neither source text nor a schedule grants permission to run a model.
 mod intake;
 mod queue;
+mod report;
 use super::{store, Binding, Editor, Handoff, Role, WorkspaceDb};
 use crate::{
     db::goals::{
@@ -14,6 +15,7 @@ use crate::{
 pub use intake::{Access, Assignment, Page, Scan};
 pub(super) use queue::claim;
 pub use queue::Pending;
+pub use report::AssignedReport;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -257,6 +259,7 @@ impl WorkspaceDb {
             failure: None,
         };
         match scan {
+            Scan::Report(approved) => report::record(&tx, &mut s, approved, &mut run)?,
             Scan::Failed(code) => run.failure = Some(code),
             Scan::Page(page) => intake::ingest(&tx, &mut s, page, &mut run)?,
         }

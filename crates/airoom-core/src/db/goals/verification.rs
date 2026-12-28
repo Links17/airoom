@@ -76,7 +76,7 @@ fn supports(need: Risk, actual: Mode) -> bool {
     )
 }
 
-fn validate_checks(checks: &[Check], criteria: usize) -> Result<()> {
+pub(super) fn validate_checks(checks: &[Check], criteria: usize) -> Result<()> {
     if checks.is_empty() || checks.len() > 256 {
         return invalid("checks must be nonempty and at most 256");
     }
@@ -285,4 +285,10 @@ pub struct Report {
     bytes: Vec<u8>,
     digest: String,
     artifact_ref: String,
+}
+
+/// Quality reporting consumes only current host-pinned verifier evidence.
+pub(super) fn quality_records(db: &rusqlite::Connection, b: &Batch) -> Result<Vec<ResultRecord>> {
+    ledger::require(db, b)?;
+    ledger::records(db, b)
 }

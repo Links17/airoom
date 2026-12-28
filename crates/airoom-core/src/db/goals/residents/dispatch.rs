@@ -351,6 +351,7 @@ impl WorkspaceDb {
             super::ux::writer(&tx, goal, attempt.trace_id())?;
             let owner = store::latest(&tx, job.owner)?;
             owner.mission.validate()?;
+            super::wake::claim(&tx, goal, job)?;
             if owner.version != job.binding_version
                 || !owner.enabled
                 || owner.expires_ms.is_some_and(|expiry| job.now_ms >= expiry)

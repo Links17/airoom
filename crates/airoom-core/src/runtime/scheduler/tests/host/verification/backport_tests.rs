@@ -355,3 +355,124 @@ fn ambiguous_parent_and_stale_owner_never_move_a_target() {
     assert_eq!(git(&repo, &["rev-parse", "release/a"]), *base);
     assert!(git(&repo, &["for-each-ref", "refs/airoom/backports"]).is_empty());
 }
+
+#[test]
+fn release_requests_reconcile_only_their_own_target_after_restart() {
+    let (dir, rt) = setup();
+    let (a, repo, _pool) = fixture(dir.path(), &rt);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let allow = allowlist(source_fixture(
+        &a.host,
+        &a.goal,
+        &head,
+        &head,
+        MergeMethod::Squash,
+    ));
+    let goal = a.goal.id.as_str();
+    let revision = a.goal.revision;
+    let mut inbox = Inbox::default();
+    let [left, right] = ["release/a", "release/b"].map(|target| {
+        let pending = a
+            .host
+            .request_backport(goal, revision, &allow, target, &mut inbox)
+            .unwrap();
+        assert_eq!(pending.stage, Stage::AwaitReceipt);
+        pending
+    });
+    let id = left.request.id;
+    assert_ne!(id, right.request.id);
+    drop(a.host);
+    let host = rt
+        .acquire_goal_host(&a.workspace, HostKind::Embedded)
+        .unwrap();
+    let db = rt
+        .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap();
+    let replace = |record: &Record| {
+        assert_eq!(
+            db.execute(
+                "UPDATE goal_backports SET record=?1 WHERE id=?2",
+                rusqlite::params![serde_json::to_string(record).unwrap(), id.to_string()],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    let retry =
+        |inbox: &mut Inbox| host.request_backport(goal, revision, &allow, "release/a", inbox);
+    let reject = |record: &Record, inbox: &mut Inbox| {
+        let before = (inbox.writes.clone(), inbox.lookups);
+        replace(record);
+        assert!(retry(inbox).is_err());
+        assert_eq!((inbox.writes.clone(), inbox.lookups), before);
+        assert!(host.backport(id).is_err());
+        assert!(host.backports(goal, revision).is_err());
+        assert_eq!(host.backport(right.request.id).unwrap(), right);
+    };
+    reject(&right, &mut inbox);
+    let mut crossed = left.clone();
+    crossed.request.target = right.request.target.clone();
+    reject(&crossed, &mut inbox);
+    let mut mismatched = left.clone();
+    mismatched.request.merged = "0".repeat(40);
+    reject(&mismatched, &mut inbox);
+    // The branch key is unchanged, but its policy must still be authorized.
+    let mut changed = left.clone();
+    changed.request.requirements.owner = "different-team".into();
+    replace(&changed);
+    assert!(retry(&mut inbox).is_err());
+    changed.request.requirements = left.request.requirements.clone();
+    changed.request.requirements.checks.clear();
+    replace(&changed);
+    assert!(retry(&mut inbox).is_err());
+
+    // The source PR is pinned by the merge journal rather than a row key.
+    let mut wrong_pull = left.clone();
+    wrong_pull.request.pull += 1;
+    replace(&wrong_pull);
+    assert!(retry(&mut inbox).is_err());
+    assert_eq!(inbox.lookups, 0);
+
+    replace(&left);
+    db.execute_batch(
+        "CREATE TRIGGER skip_ack BEFORE UPDATE ON goal_backports
+        BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    assert!(retry(&mut inbox).is_err());
+    assert_eq!(host.backport(id).unwrap(), left);
+    db.execute_batch("DROP TRIGGER skip_ack").unwrap();
+    let acknowledged = retry(&mut inbox).unwrap();
+    assert_eq!(acknowledged.stage, Stage::Requested);
+    assert_eq!(acknowledged.request, left.request);
+    assert_eq!(acknowledged, retry(&mut inbox).unwrap());
+    assert_eq!(acknowledged.acknowledgement.as_ref().unwrap().number, 100);
+    let mut bad = acknowledged.clone();
+    bad.acknowledgement.as_mut().unwrap().request = right.request.id;
+    reject(&bad, &mut inbox);
+    bad.acknowledgement.as_mut().unwrap().request = id;
+    bad.acknowledgement.as_mut().unwrap().number = 0;
+    reject(&bad, &mut inbox);
+    bad.acknowledgement = None;
+    reject(&bad, &mut inbox);
+    bad = acknowledged.clone();
+    bad.stage = Stage::Candidate { sha: head };
+    reject(&bad, &mut inbox);
+    bad.stage = Stage::AwaitReceipt;
+    reject(&bad, &mut inbox);
+    // The other target can finish while the first still needs investigation.
+    let other = host
+        .request_backport(goal, revision, &allow, "release/b", &mut inbox)
+        .unwrap();
+    assert_eq!(other.request, right.request);
+    assert_eq!(other.acknowledgement.as_ref().unwrap().number, 101);
+    assert!(host.backport(id).is_err());
+    replace(&acknowledged);
+    assert_eq!(
+        host.backports(goal, revision).unwrap(),
+        [acknowledged, other]
+    );
+    assert_eq!(inbox.writes, [id, right.request.id]);
+    assert_eq!(inbox.lookups, 3);
+    assert_eq!(host.delivery_history(goal, revision).unwrap().len(), 1);
+}

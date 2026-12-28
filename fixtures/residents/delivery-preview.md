@@ -14,6 +14,14 @@ An unanswered question on the candidate’s own goal revision blocks a new deliv
 
 A candidate can remain locally verified while the host waits for a new decision. The host checks again after observing the provider, in the transaction that records the next action. If a question arrives after a write was claimed, use `reconcile_delivery` with its operation ID to recover the original receipt. Do not repeat the write. The next action must pass the current checks independently.
 
+## Release target recovery
+
+Each release request has its own ID and a unique repository, integrated commit and target branch. An unanswered request can only trigger a lookup of that ID. A retry also checks the original merge operation and pull request. A tracker receipt identifies the request and carries a positive issue number. It confirms the request only.
+
+Reads compare the stored request with its database key, goal and revision. A mismatched row fails the full list and that individual lookup. Other targets remain independently accessible by ID. A host should surface the error and preserve the row for investigation. Do not resend the request. These consistency checks assume trusted storage and an authenticated tracker.
+
+Run `cargo test --locked -p airoom-core --lib -- backport_tests` for offline histories, isolated leases and recovery across a host restart.
+
 ## Host adapter
 
 `WorkspaceDb::advance_delivery` takes a trusted `GitHub` implementation. The shipped tests supply a local fake. No network client, Git credential, webhook listener or background delivery service is installed. The host must supply the active policy independently of the observation. Bind the provider to the exact repository and restrict publication to the verified commit. Do not reconstruct a patch from a model response or stage files from a working directory.

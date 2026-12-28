@@ -1002,3 +1002,35 @@ async fn host_restart_discovers_unfinished_work_without_a_room_or_provider_call(
     assert_eq!(db.recovery_inventory().unwrap().notices.len(), 2);
     assert_eq!(start.notices.len(), 1);
 }
+
+#[tokio::test]
+async fn reconnect_replays_current_dispatch_without_launching_another_worker() {
+    let (dir, db, goal) = fixture();
+    let one = owner(&db);
+    let worker = SlowWriter(tokio::sync::Notify::new());
+    let cancel = CancellationToken::new();
+    let route = policy(1);
+    let start = db.goal_frame(None).unwrap();
+    let mut running = Box::pin(db.dispatch_bug(&goal, job(&one), &route, &worker, &cancel));
+    assert!(futures::poll!(&mut running).is_pending());
+    let frame = reopen(&dir).goal_frame(Some(&start.cursor)).unwrap();
+    assert!(!frame.reset);
+    assert_eq!(frame.goals.len(), 1);
+    let active = frame.goals[0].dispatch.as_ref().unwrap();
+    assert_eq!(active.goal, goal.id);
+    assert!(active.terminal_ms.is_none());
+    db.record_worker_evidence(&active.trace, &"c".repeat(64))
+        .unwrap();
+    worker.0.notify_one();
+    let receipt = running.await.unwrap();
+    assert_eq!(receipt.attempt().trace_id(), active.trace);
+    accept(&db, &active.trace);
+    let latest = reopen(&dir).goal_frame(Some(&frame.cursor)).unwrap();
+    assert!(!latest.reset && !latest.events.is_empty());
+    assert_eq!(latest.goals.len(), 1);
+    let done = latest.goals[0].dispatch.as_ref().unwrap();
+    assert_eq!(done.id, active.id);
+    assert_eq!(done.decision, Some(Decision::Accepted));
+    assert!(db.pending_dispatches().unwrap().is_empty());
+    assert_eq!(latest.goals, db.goal_frame(None).unwrap().goals);
+}

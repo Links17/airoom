@@ -25,6 +25,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
+mod goal_commands;
 pub mod goal_startup;
 
 pub struct WorkspaceRuntime {

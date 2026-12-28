@@ -67,7 +67,7 @@ pub(super) fn register(tx: &Transaction<'_>, trace: &str, limits: Limits, now: i
     Ok(())
 }
 
-pub(super) fn load(conn: &Connection, trace: &str) -> Result<Option<Dispatch>> {
+pub(in crate::db::goals) fn load(conn: &Connection, trace: &str) -> Result<Option<Dispatch>> {
     let row = conn
         .query_row(
             "SELECT id,trace,state_json FROM goal_dispatches WHERE trace=?1",

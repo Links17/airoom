@@ -1,4 +1,5 @@
 pub mod attempts;
+pub mod commands;
 pub mod decisions;
 pub mod leases;
 pub mod plan;
@@ -94,7 +95,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     attempts::migrate(conn)?;
     residents::migrate(conn)?;
     recovery::migrate(conn)?;
-    supervision::migrate(conn)
+    supervision::migrate(conn)?;
+    commands::migrate(conn)
 }
 
 fn non_empty(value: &str) -> bool {
@@ -260,10 +262,20 @@ impl WorkspaceDb {
 
     pub fn revise_goal(&self, id: &str, version: i64, spec: GoalSpec) -> Result<GoalSnapshot> {
         validate_spec(&spec)?;
-        let spec_json = serde_json::to_string(&spec)?;
         let mut guard = self.goals_mutex()?;
         let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (cur_version, cur_revision) = current_version(&tx, id)?;
+        let snapshot = Self::revise_in(&tx, id, version, spec)?;
+        tx.commit()?;
+        Ok(snapshot)
+    }
+
+    fn revise_in(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        version: i64,
+        spec: GoalSpec,
+    ) -> Result<GoalSnapshot> {
+        let (cur_version, cur_revision) = current_version(tx, id)?;
         if cur_version != version {
             return Err(stale_goal());
         }
@@ -274,24 +286,24 @@ impl WorkspaceDb {
         )?;
         let prev: GoalSpec = serde_json::from_str(&prev_json)?;
         if prev == spec {
-            let snapshot = load_snapshot(&tx, id, None)?;
-            tx.commit()?;
+            let snapshot = load_snapshot(tx, id, None)?;
             return Ok(snapshot);
         }
-        let next_revision = cur_revision + 1;
+        let next_revision = cur_revision.checked_add(1).ok_or_else(stale_goal)?;
+        let next_version = cur_version.checked_add(1).ok_or_else(stale_goal)?;
+        let spec_json = serde_json::to_string(&spec)?;
         tx.execute(
             "INSERT INTO goal_revisions (goal_id, revision, spec_json) VALUES (?1, ?2, ?3)",
             params![id, next_revision, spec_json],
         )?;
         let updated = tx.execute(
             "UPDATE goals SET version=?1, revision=?2 WHERE id=?3 AND version=?4",
-            params![cur_version + 1, next_revision, id, cur_version],
+            params![next_version, next_revision, id, cur_version],
         )?;
         if updated != 1 {
             return Err(stale_goal());
         }
-        let snapshot = load_snapshot(&tx, id, None)?;
-        tx.commit()?;
+        let snapshot = load_snapshot(tx, id, None)?;
         Ok(snapshot)
     }
 

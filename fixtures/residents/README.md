@@ -82,3 +82,14 @@ Use a durable provider database for Git leases and artifacts. Keep it private an
 3. Call `restore_workspace_checkpoint` only with a fresh output and a confirmed base. The provider reserves one destination. A retry checks the exact same lease and working files. It never overwrites the source. If the host stopped before recording the allocated checkout identity, inspect the reservation and retained files. An uncertain application with different bytes stays blocked. A successful restore requires a new independent review before export.
 
 A Git checkpoint covers the binary diff from the base, including trackable new files. It excludes ignored files, index staging state, process memory and approvals. The host still owns retention, process supervision and notification delivery. The startup scan never restores files automatically.
+
+## Shared Goals commands and reconnects
+
+A trusted host can call `AppRuntime::goal_frame(workspace_id, None)` to read an already initialized workspace without starting a room or a worker. Each state includes the current goal, supervision settings, context for this revision and the latest stored dispatch if present. A dispatch record alone cannot prove a worker is alive.
+
+- Supply the current goal and control versions and a fresh UUID to `apply_goal_command`. A successful command, its events and its receipt commit together. On an uncertain response retry with the same UUID and payload. On a stale version refresh first. A changed request needs a new UUID.
+- Appending context adds a note of up to 16 KiB and keeps the current evidence and scope. Revising creates a new revision with fresh criteria and preserves supervision deadlines. Pause and resume change supervision only. Cancel is terminal for the revision. These operations do not prove an active process has stopped.
+- Keep the last **applied frame** cursor. A wakeup or a command receipt can skip unrelated updates. Fetch the next frame using that saved cursor, apply each changed goal once, then advance the cursor. Serialize reads or discard a response if its starting cursor has since changed. Events invalidate cached state and must never trigger execution.
+- The latest 256 events are retained. Replace the entire cache on a reset, including a foreign stream, a cursor ahead of the host or missing history. Receipt replay remains available after event retention expires.
+
+These local APIs require the normal workspace migrations to have run. Remote mutation permissions and execution host ownership must be established separately before exposing them to clients.

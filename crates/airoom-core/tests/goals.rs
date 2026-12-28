@@ -527,3 +527,6 @@ mod residents;
 
 #[path = "goals/startup.rs"]
 mod startup;
+
+#[path = "goals/commands.rs"]
+mod commands;

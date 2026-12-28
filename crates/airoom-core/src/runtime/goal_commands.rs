@@ -1,0 +1,45 @@
+//! Trusted host boundary only. No implicit registration, migrations, room
+//! creation or worker start when a client refreshes a frame or sends a command.
+use super::{goal_startup::database_path, AppRuntime};
+use crate::{
+    db::goals::commands::{self, Command, Cursor, Frame, Receipt},
+    error::{AiRoomError, Result},
+};
+use rusqlite::{Connection, OpenFlags};
+
+impl AppRuntime {
+    fn goal_connection(&self, id: &str, flags: OpenFlags) -> Result<Connection> {
+        let all = self.config_store.registered_workspaces()?;
+        let missing = || AiRoomError::NotFound(format!("Goals workspace {id}"));
+        let info = all.iter().find(|info| info.id == id).ok_or_else(missing)?;
+        if all
+            .iter()
+            .filter(|w| w.id == id || w.path == info.path)
+            .count()
+            != 1
+        {
+            return Err(AiRoomError::InvalidInput(
+                "ambiguous goals workspace".into(),
+            ));
+        }
+        let path = database_path(info)
+            .map_err(|_| AiRoomError::InvalidInput("unavailable goals workspace".into()))?
+            .ok_or_else(missing)?;
+        let conn = Connection::open_with_flags(
+            path,
+            flags | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        Ok(conn)
+    }
+
+    pub fn goal_frame(&self, workspace_id: &str, after: Option<&Cursor>) -> Result<Frame> {
+        let mut conn = self.goal_connection(workspace_id, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        commands::frame(&mut conn, after)
+    }
+
+    pub fn apply_goal_command(&self, workspace_id: &str, command: &Command) -> Result<Receipt> {
+        let mut conn = self.goal_connection(workspace_id, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        commands::apply(&mut conn, command)
+    }
+}

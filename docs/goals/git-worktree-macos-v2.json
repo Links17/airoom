@@ -1,0 +1,562 @@
+{
+  "experiment": "links17-airoom-git-worktree-half",
+  "ok": true,
+  "layerfs_measured": false,
+  "defaults_changed": false,
+  "fixture": {
+    "version": 2,
+    "name": "airoom-git-half",
+    "rust_edition": "2021",
+    "node": "stdlib-only",
+    "asset": "icon.bin-v1"
+  },
+  "source_sha": "a4e5fa01b3165a0ae8e5ced9dc5653e60af7fa6d",
+  "source_sha_unchanged": true,
+  "lock_sha256": "77a0cb1e518b782a2c07b774fcd51c6e675eee647758ef3493e38c95b84f51a2",
+  "concurrency_cap": 1,
+  "cargo_jobs": 1,
+  "cache_policy": {
+    "clean": "cargo target inside each worktree",
+    "cache": "shared CARGO_TARGET_DIR in the run temp dir",
+    "cargo_home": "redirected into the run temp dir",
+    "network": "none; cargo --offline"
+  },
+  "host": {
+    "os": "Darwin",
+    "release": "25.5.0",
+    "machine": "arm64",
+    "cpu": "Apple M1 Pro",
+    "cpu_count": 10,
+    "python": "3.14.6",
+    "filesystem": "apfs",
+    "disk_free_bytes": 127749382144,
+    "memory": {
+      "total": 34359738368,
+      "available": null
+    }
+  },
+  "toolchain": {
+    "git": {
+      "present": true,
+      "version": "git version 2.50.1 (Apple Git-155)"
+    },
+    "rustc": {
+      "present": true,
+      "version": "rustc 1.89.0 (29483883e 2025-08-04)"
+    },
+    "cargo": {
+      "present": true,
+      "version": "cargo 1.89.0 (c24e10642 2025-06-23)"
+    },
+    "node": {
+      "present": true,
+      "version": "v24.0.1"
+    }
+  },
+  "samples": 3,
+  "prepare_base_s": 0.138934,
+  "refresh_prepared_base_s": 0.050743,
+  "refresh_ok": true,
+  "prime_cold": {
+    "clean": {
+      "valid": true,
+      "metrics": {
+        "add_s": 0.035012,
+        "first_check_s": 2.0591,
+        "time_to_result_s": 2.09483,
+        "incremental_build_s": 1.608946,
+        "checkpoint_s": 0.049558,
+        "recovery_s": 0.097063,
+        "cleanup_s": 0.023794,
+        "total_s": 3.876663
+      },
+      "skipped": [],
+      "errors": [],
+      "symlink_ok": true,
+      "executable_ok": true,
+      "stale_absolute_paths": [],
+      "dirty_recovered": true,
+      "dirty_replayed": true,
+      "outputs_verified": true,
+      "base_marker_ok": true,
+      "disk_delta_bytes": 3061210,
+      "incremental_code": 0,
+      "checkpoint_code": 0,
+      "cleanup_code": 0,
+      "child_rss_bytes": 87146496
+    },
+    "cache": {
+      "valid": true,
+      "metrics": {
+        "add_s": 0.028317,
+        "first_check_s": 2.35557,
+        "time_to_result_s": 2.384398,
+        "incremental_build_s": 2.481596,
+        "checkpoint_s": 0.055341,
+        "recovery_s": 0.100532,
+        "cleanup_s": 0.01966,
+        "total_s": 5.043081
+      },
+      "skipped": [],
+      "errors": [],
+      "symlink_ok": true,
+      "executable_ok": true,
+      "stale_absolute_paths": [],
+      "dirty_recovered": true,
+      "dirty_replayed": true,
+      "outputs_verified": true,
+      "base_marker_ok": true,
+      "disk_delta_bytes": 2,
+      "incremental_code": 0,
+      "checkpoint_code": 0,
+      "cleanup_code": 0,
+      "child_rss_bytes": 87228416
+    }
+  },
+  "modes": {
+    "clean": {
+      "runs": 3,
+      "valid": 3,
+      "summary": {
+        "add_s": {
+          "n": 3,
+          "median": 0.031341,
+          "p95": 0.031905,
+          "max": 0.031905
+        },
+        "first_check_s": {
+          "n": 3,
+          "median": 2.261216,
+          "p95": 2.299324,
+          "max": 2.299324
+        },
+        "time_to_result_s": {
+          "n": 3,
+          "median": 2.29188,
+          "p95": 2.331244,
+          "max": 2.331244
+        },
+        "incremental_build_s": {
+          "n": 3,
+          "median": 2.623311,
+          "p95": 3.095405,
+          "max": 3.095405
+        },
+        "checkpoint_s": {
+          "n": 3,
+          "median": 0.066525,
+          "p95": 0.066632,
+          "max": 0.066632
+        },
+        "recovery_s": {
+          "n": 3,
+          "median": 0.103392,
+          "p95": 0.104226,
+          "max": 0.104226
+        },
+        "cleanup_s": {
+          "n": 3,
+          "median": 0.023021,
+          "p95": 0.025963,
+          "max": 0.025963
+        },
+        "total_s": {
+          "n": 3,
+          "median": 5.153751,
+          "p95": 5.57253,
+          "max": 5.57253
+        }
+      },
+      "raw": [
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.031341,
+            "first_check_s": 2.299324,
+            "time_to_result_s": 2.331244,
+            "incremental_build_s": 2.623311,
+            "checkpoint_s": 0.066525,
+            "recovery_s": 0.104226,
+            "cleanup_s": 0.025963,
+            "total_s": 5.153751
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "dirty_replayed": true,
+          "outputs_verified": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 3061210,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87212032
+        },
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.031905,
+            "first_check_s": 1.711236,
+            "time_to_result_s": 1.743629,
+            "incremental_build_s": 1.490209,
+            "checkpoint_s": 0.066632,
+            "recovery_s": 0.103392,
+            "cleanup_s": 0.022276,
+            "total_s": 3.428579
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "dirty_replayed": true,
+          "outputs_verified": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 3061210,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87212032
+        },
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.030138,
+            "first_check_s": 2.261216,
+            "time_to_result_s": 2.29188,
+            "incremental_build_s": 3.095405,
+            "checkpoint_s": 0.062176,
+            "recovery_s": 0.097726,
+            "cleanup_s": 0.023021,
+            "total_s": 5.57253
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "dirty_replayed": true,
+          "outputs_verified": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 3061210,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87228416
+        }
+      ]
+    },
+    "cache": {
+      "runs": 3,
+      "valid": 3,
+      "summary": {
+        "add_s": {
+          "n": 3,
+          "median": 0.030302,
+          "p95": 0.031404,
+          "max": 0.031404
+        },
+        "first_check_s": {
+          "n": 3,
+          "median": 2.92493,
+          "p95": 3.019852,
+          "max": 3.019852
+        },
+        "time_to_result_s": {
+          "n": 3,
+          "median": 2.955257,
+          "p95": 3.050726,
+          "max": 3.050726
+        },
+        "incremental_build_s": {
+          "n": 3,
+          "median": 1.699991,
+          "p95": 1.797891,
+          "max": 1.797891
+        },
+        "checkpoint_s": {
+          "n": 3,
+          "median": 0.054728,
+          "p95": 0.067701,
+          "max": 0.067701
+        },
+        "recovery_s": {
+          "n": 3,
+          "median": 0.097793,
+          "p95": 0.108026,
+          "max": 0.108026
+        },
+        "cleanup_s": {
+          "n": 3,
+          "median": 0.020031,
+          "p95": 0.026881,
+          "max": 0.026881
+        },
+        "total_s": {
+          "n": 3,
+          "median": 4.802748,
+          "p95": 5.034187,
+          "max": 5.034187
+        }
+      },
+      "raw": [
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.030302,
+            "first_check_s": 3.019852,
+            "time_to_result_s": 3.050726,
+            "incremental_build_s": 1.797891,
+            "checkpoint_s": 0.067701,
+            "recovery_s": 0.096224,
+            "cleanup_s": 0.020031,
+            "total_s": 5.034187
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "dirty_replayed": true,
+          "outputs_verified": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 2,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87228416
+        },
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.031404,
+            "first_check_s": 2.363467,
+            "time_to_result_s": 2.395415,
+            "incremental_build_s": 1.699991,
+            "checkpoint_s": 0.050092,
+            "recovery_s": 0.097793,
+            "cleanup_s": 0.018952,
+            "total_s": 4.263697
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "dirty_replayed": true,
+          "outputs_verified": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 2,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87228416
+        },
+        {
+          "valid": true,
+          "metrics": {
+            "add_s": 0.029753,
+            "first_check_s": 2.92493,
+            "time_to_result_s": 2.955257,
+            "incremental_build_s": 1.656444,
+            "checkpoint_s": 0.054728,
+            "recovery_s": 0.108026,
+            "cleanup_s": 0.026881,
+            "total_s": 4.802748
+          },
+          "skipped": [],
+          "errors": [],
+          "symlink_ok": true,
+          "executable_ok": true,
+          "stale_absolute_paths": [],
+          "dirty_recovered": true,
+          "dirty_replayed": true,
+          "outputs_verified": true,
+          "base_marker_ok": true,
+          "disk_delta_bytes": 2,
+          "incremental_code": 0,
+          "checkpoint_code": 0,
+          "cleanup_code": 0,
+          "child_rss_bytes": 87228416
+        }
+      ]
+    }
+  },
+  "isolation": {
+    "ok": true,
+    "peers_unchanged": true,
+    "leaked": false,
+    "independent_watch_events": true,
+    "cleanup_ok": true
+  },
+  "concurrency": [
+    {
+      "requested": 1,
+      "kind": "measured",
+      "ran": true,
+      "parallel": false,
+      "seconds": 1.802981,
+      "valid": 1,
+      "of": 1,
+      "results": {
+        "runs": 1,
+        "valid": 1,
+        "summary": {
+          "add_s": {
+            "n": 1,
+            "median": 0.032627,
+            "p95": 0.032627,
+            "max": 0.032627
+          },
+          "first_check_s": {
+            "n": 1,
+            "median": 0.910474,
+            "p95": 0.910474,
+            "max": 0.910474
+          },
+          "time_to_result_s": {
+            "n": 1,
+            "median": 0.943658,
+            "p95": 0.943658,
+            "max": 0.943658
+          },
+          "incremental_build_s": {
+            "n": 1,
+            "median": 0.646829,
+            "p95": 0.646829,
+            "max": 0.646829
+          },
+          "checkpoint_s": {
+            "n": 1,
+            "median": 0.050936,
+            "p95": 0.050936,
+            "max": 0.050936
+          },
+          "recovery_s": {
+            "n": 1,
+            "median": 0.130554,
+            "p95": 0.130554,
+            "max": 0.130554
+          },
+          "cleanup_s": {
+            "n": 1,
+            "median": 0.027054,
+            "p95": 0.027054,
+            "max": 0.027054
+          },
+          "total_s": {
+            "n": 1,
+            "median": 1.802741,
+            "p95": 1.802741,
+            "max": 1.802741
+          }
+        },
+        "raw": [
+          {
+            "valid": true,
+            "metrics": {
+              "add_s": 0.032627,
+              "first_check_s": 0.910474,
+              "time_to_result_s": 0.943658,
+              "incremental_build_s": 0.646829,
+              "checkpoint_s": 0.050936,
+              "recovery_s": 0.130554,
+              "cleanup_s": 0.027054,
+              "total_s": 1.802741
+            },
+            "skipped": [],
+            "errors": [],
+            "symlink_ok": true,
+            "executable_ok": true,
+            "stale_absolute_paths": [],
+            "dirty_recovered": true,
+            "dirty_replayed": true,
+            "outputs_verified": true,
+            "base_marker_ok": true,
+            "disk_delta_bytes": 3061210,
+            "incremental_code": 0,
+            "checkpoint_code": 0,
+            "cleanup_code": 0,
+            "child_rss_bytes": 87228416
+          }
+        ]
+      },
+      "need_disk_bytes": 83886080,
+      "need_mem_bytes": 134217728,
+      "disk_ok": true,
+      "mem_ok": true,
+      "mem_known": false
+    },
+    {
+      "requested": 10,
+      "kind": "simulated_admission",
+      "ran": false,
+      "reason": "concurrency_cap",
+      "need_disk_bytes": 838860800,
+      "need_mem_bytes": 1342177280,
+      "disk_ok": true,
+      "mem_ok": false,
+      "mem_known": false
+    },
+    {
+      "requested": 25,
+      "kind": "simulated_admission",
+      "ran": false,
+      "reason": "concurrency_cap",
+      "need_disk_bytes": 2097152000,
+      "need_mem_bytes": 3355443200,
+      "disk_ok": true,
+      "mem_ok": false,
+      "mem_known": false
+    },
+    {
+      "requested": 50,
+      "kind": "simulated_admission",
+      "ran": false,
+      "reason": "concurrency_cap",
+      "need_disk_bytes": 4194304000,
+      "need_mem_bytes": 6710886400,
+      "disk_ok": true,
+      "mem_ok": false,
+      "mem_known": false
+    }
+  ],
+  "shared_cache_bytes": 3171923,
+  "child_rss_bytes": 87228416,
+  "unsupported": [
+    {
+      "case": "layerfs",
+      "reason": "not measured; no LayerFS command is invented or run"
+    },
+    {
+      "case": "interrupted_mount",
+      "reason": "git worktree has no mount step; not treated as a pass"
+    },
+    {
+      "case": "second_os",
+      "reason": "this process records only Darwin"
+    }
+  ],
+  "adoption": {
+    "host": "Darwin",
+    "workload": "synthetic-rust-node-mobile",
+    "decision": "no-adoption-change",
+    "git_fallback": "keep Git worktrees; this run does not change defaults",
+    "break_even_reuse_count_cache_vs_clean": 1,
+    "correctness_blockers": [],
+    "note": "Break-even is cache-aware Git versus clean Git only. LayerFS was not measured."
+  },
+  "limitations": [
+    "Child RSS is process-wide ru_maxrss (Linux KiB converted to bytes; macOS bytes), not a cgroup peak.",
+    "macOS available memory is not read, so concurrency above 1 stays a simulated admission there.",
+    "disk_delta_bytes omits the shared cargo cache; see shared_cache_bytes.",
+    "kind=simulated_admission rows were not executed. Failed checks are excluded from medians."
+  ]
+}

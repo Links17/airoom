@@ -7,6 +7,7 @@ downloads, no LayerFS commands, no writes outside the run temp dir.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -22,7 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-FIXTURE = {"name": "airoom-git-half", "rust_edition": "2021", "node": "stdlib-only", "asset": "icon.bin-v1"}
+FIXTURE = {"version": 2, "name": "airoom-git-half", "rust_edition": "2021", "node": "stdlib-only", "asset": "icon.bin-v1"}
 
 
 def run(cmd, cwd, env=None, timeout=180):
@@ -134,12 +135,18 @@ def toolchain():
     return found
 
 
+def rust_source(value):
+    return ('fn main() {\n    println!("' + value + '");\n'
+            '    println!("{}", env!("CARGO_MANIFEST_DIR"));\n}\n')
+
+
 def write_fixture(root: Path):
     for rel in ("src", "mobile", "assets"):
         (root / rel).mkdir(parents=True)
     (root / "Cargo.toml").write_text(
         '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n\n[[bin]]\nname = "fixture"\npath = "src/main.rs"\n')
-    (root / "src" / "main.rs").write_text('fn main() {\n    println!("fixture-ok");\n}\n')
+    (root / "Cargo.lock").write_text('version = 3\n\n[[package]]\nname = "fixture"\nversion = "0.1.0"\n')
+    (root / "src" / "main.rs").write_text(rust_source("fixture-ok"))
     (root / "package.json").write_text('{"name":"fixture","private":true,"version":"0.0.0"}\n')
     (root / "check.js").write_text(
         "const fs=require('fs');const p=require('path');\n"
@@ -156,10 +163,7 @@ def write_fixture(root: Path):
         "if not os.access(root/'mobile'/'run.sh', os.X_OK): sys.exit(4)\n"
         "print('mobile-ok')\n")
     link = root / "mobile" / "icon.link"
-    try:
-        link.symlink_to("icon.bin")
-    except OSError:
-        link.write_text("icon.bin\n")
+    link.symlink_to("icon.bin")
     script = root / "mobile" / "run.sh"
     script.write_text("#!/bin/sh\necho mobile-run\n")
     script.chmod(0o755)
@@ -167,6 +171,8 @@ def write_fixture(root: Path):
 
 
 def init_repo(root: Path, env):
+    # Produce the same commit in separate, otherwise equivalent fixture runs.
+    env = dict(env, GIT_AUTHOR_DATE="2024-01-01T00:00:00Z", GIT_COMMITTER_DATE="2024-01-01T00:00:00Z")
     created = git(root, "init", "-b", "main", env=env)
     if created["code"] != 0:
         created = git(root, "init", env=env)
@@ -185,15 +191,34 @@ def init_repo(root: Path, env):
 def base_env(cache: Path):
     env = os.environ.copy()
     for key in list(env):
-        if key.startswith("GIT_"):
+        if key.startswith(("GIT_", "CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_")):
             env.pop(key, None)
     for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER",
-                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_DIR"):
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_DIR", "RUSTC", "RUSTFLAGS",
+                "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "NODE_OPTIONS"):
         env.pop(key, None)
     env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": os.devnull, "CARGO_NET_OFFLINE": "true",
-                "CARGO_HOME": str(cache / "cargo-home")})
+                "CARGO_HOME": str(cache / "cargo-home"), "CARGO_BUILD_JOBS": "1"})
     return env
+
+
+def verified_build(work: Path, env, expected):
+    build = run(["cargo", "build", "--locked", "--offline", "--quiet"], work, env=env)
+    if build["code"]:
+        return build
+    target = Path(env.get("CARGO_TARGET_DIR", work / "target"))
+    result = run([str(target / "debug" / "fixture")], work, env=env, timeout=15)
+    if result["code"]:
+        return result
+    # The second line is compiled into the binary. A reused target built
+    # under a different checkout cannot pass merely by returning zero.
+    lines = result["stdout"].splitlines()
+    if len(lines) != 2 or lines[0] != expected:
+        return {"code": 1, "stderr": "unexpected Rust output"}
+    if not Path(lines[1]).is_absolute() or Path(lines[1]).resolve() != work.resolve():
+        return {"code": 1, "stderr": "stale Rust manifest directory"}
+    return {"code": 0, "stderr": "", "output": expected}
 
 
 def run_checks(work: Path, env):
@@ -206,7 +231,13 @@ def run_checks(work: Path, env):
         steps.append(run(["node", "check.js"], work, env=env, timeout=30))
     steps.append(run([sys.executable, "mobile/probe.py"], work, env=env, timeout=30))
     if shutil.which("cargo"):
-        steps.append(run(["cargo", "build", "--offline", "--quiet"], work, env=env))
+        steps.append(verified_build(work, env, "fixture-ok"))
+    for step in steps:
+        cmd = step.get("cmd", [])
+        if step["code"] == 0 and len(cmd) > 1 and cmd[1] in ("check.js", "mobile/probe.py"):
+            expected = "node-ok" if cmd[1] == "check.js" else "mobile-ok"
+            if step["stdout"].strip() != expected:
+                step.update(code=1, stderr="unexpected fixture output: " + cmd[1])
     failed = [s for s in steps if s["code"] != 0]
     return {"ok": not failed, "skipped": skipped, "errors": [s["stderr"] for s in failed]}
 
@@ -229,27 +260,37 @@ def sample_once(base: Path, mode: str, cache: Path):
     t_check = time.perf_counter()
     checks = run_checks(work, env)
     metrics["first_check_s"] = round(time.perf_counter() - t_check, 6)
+    metrics["time_to_result_s"] = round(time.perf_counter() - t0, 6)
     inc_code = None
     if shutil.which("cargo"):
-        (work / "src" / "main.rs").write_text('fn main() {\n    println!("fixture-ok-2");\n}\n')
+        (work / "src" / "main.rs").write_text(rust_source("fixture-ok-2"))
         t_inc = time.perf_counter()
-        inc = run(["cargo", "build", "--offline", "--quiet"], work, env=env)
+        inc = verified_build(work, env, "fixture-ok-2")
+        if inc["code"]:
+            checks["errors"].append(inc["stderr"])
         metrics["incremental_build_s"] = round(time.perf_counter() - t_inc, 6)
         inc_code = inc["code"]
     t_cp = time.perf_counter()
-    git(work, "add", "-A", env=env)
-    checkpoint = git(work, "commit", "--allow-empty", "-m", "checkpoint", env=env)
+    staged = git(work, "add", "-A", env=env)
+    checkpoint = git(work, "commit", "-m", "checkpoint", env=env)
     metrics["checkpoint_s"] = round(time.perf_counter() - t_cp, 6)
     (work / "dirty.txt").write_text("dirty\n")
     (work / "src" / "main.rs").write_text('fn main() {\n    println!("dirty");\n}\n')
     t_rec = time.perf_counter()
-    checkout = git(work, "checkout", "--", ".", env=env)
-    clean = git(work, "clean", "-fd", env=env)
+    # Save the uncommitted tracked and untracked files without a shared
+    # stash ref. Restore the dirty tree, then recover the last checkpoint.
+    saved = git(work, "add", "-A", env=env)
+    dirty = git(work, "write-tree", env=env)
+    restore = git(work, "read-tree", "--reset", "-u", "HEAD", env=env)
+    clean = not (work / "dirty.txt").exists() and (work / "src" / "main.rs").read_text() == rust_source("fixture-ok-2")
+    replay = git(work, "read-tree", "--reset", "-u", dirty["stdout"].strip(), env=env)
+    dirty_ok = (clean and not any(x["code"] for x in (saved, dirty, restore, replay))
+                and (work / "dirty.txt").is_file() and (work / "dirty.txt").read_text() == "dirty\n"
+                and (work / "src" / "main.rs").read_text() == 'fn main() {\n    println!("dirty");\n}\n')
+    checkout = git(work, "read-tree", "--reset", "-u", "HEAD", env=env)
     metrics["recovery_s"] = round(time.perf_counter() - t_rec, 6)
-    restored_body = 'fn main() {\n    println!("fixture-ok-2");\n}\n'
-    recovered = (checkout["code"] == 0 and clean["code"] == 0
-                 and not (work / "dirty.txt").exists()
-                 and (work / "src" / "main.rs").read_text() == restored_body)
+    recovered = (dirty_ok and checkout["code"] == 0 and not (work / "dirty.txt").exists()
+                 and (work / "src" / "main.rs").read_text() == rust_source("fixture-ok-2"))
     marker_ok = (base / "assets" / "marker.txt").read_text() == "marker-v1\n"
     link_path = work / "mobile" / "icon.link"
     symlink_ok = link_path.is_symlink() and os.readlink(link_path) == "icon.bin"
@@ -259,11 +300,12 @@ def sample_once(base: Path, mode: str, cache: Path):
     removed = git(base, "worktree", "remove", "--force", str(work), env=env)
     metrics["cleanup_s"] = round(time.perf_counter() - t_rm, 6)
     metrics["total_s"] = round(time.perf_counter() - t0, 6)
-    valid = (checkpoint["code"] == 0 and removed["code"] == 0 and checks["ok"] and inc_code in (0, None)
+    valid = (staged["code"] == checkpoint["code"] == removed["code"] == 0 and checks["ok"] and inc_code == 0
              and recovered and marker_ok and symlink_ok and exe_ok and not stale)
     return {"valid": valid, "metrics": metrics, "skipped": checks["skipped"], "errors": checks["errors"],
             "symlink_ok": symlink_ok, "executable_ok": exe_ok, "stale_absolute_paths": stale,
-            "dirty_recovered": recovered, "base_marker_ok": marker_ok, "disk_delta_bytes": delta,
+            "dirty_recovered": recovered, "dirty_replayed": dirty_ok,
+            "outputs_verified": checks["ok"] and inc_code == 0, "base_marker_ok": marker_ok, "disk_delta_bytes": delta,
             "incremental_code": inc_code, "checkpoint_code": checkpoint["code"], "cleanup_code": removed["code"],
             "child_rss_bytes": child_rss()}
 
@@ -276,7 +318,7 @@ def quantile(xs, q):
 
 
 def summarize(rows):
-    keys = ("add_s", "first_check_s", "incremental_build_s", "checkpoint_s", "recovery_s", "cleanup_s", "total_s")
+    keys = ("add_s", "first_check_s", "time_to_result_s", "incremental_build_s", "checkpoint_s", "recovery_s", "cleanup_s", "total_s")
     valid = [r for r in rows if r.get("valid")]
     summary = {}
     for key in keys:
@@ -290,7 +332,7 @@ def resources_allow(n, host):
     mem = (host.get("memory") or {}).get("available")
     need_disk, need_mem = n * 80 * 1024 * 1024, n * 128 * 1024 * 1024
     disk_ok = host["disk_free_bytes"] >= need_disk + 256 * 1024 * 1024
-    mem_ok = mem is not None and mem >= need_mem if n > 1 else True
+    mem_ok = mem >= need_mem if mem is not None else n == 1
     return disk_ok and mem_ok, {"need_disk_bytes": need_disk, "need_mem_bytes": need_mem,
                                 "disk_ok": disk_ok, "mem_ok": mem_ok, "mem_known": mem is not None}
 
@@ -299,6 +341,41 @@ def break_even(clean, cold, warm):
     if clean is None or cold is None or warm is None or clean <= warm:
         return None
     return max(1, math.ceil((cold - warm) / (clean - warm)))
+
+
+WATCH = r"""
+const fs = require("fs");
+const [left, right] = process.argv.slice(1);
+const target = "marker.txt";
+const file = root => require("path").join(root, target);
+const token = require("crypto").randomBytes(16).toString("hex");
+const read = root => fs.readFileSync(file(root), "utf8");
+if (read(left) !== "marker-v1\n" || read(right) !== "marker-v1\n") process.exit(2);
+const roots = [left,right];
+const timeout = setTimeout(() => process.exit(3), 5000);
+// Register both watchers before starting either write. A truncate event
+// may arrive before the bytes, so validate the files after both promises.
+const events = roots.map(root => new Promise((resolve, reject) => {
+  const watcher = fs.watch(root, (_, name) => {
+    if (name != null && name !== target) return;
+    watcher.close();
+    resolve();
+  });
+  watcher.on("error", reject);
+}));
+const writes = roots.map((root,i) => fs.promises.writeFile(file(root), token+i));
+Promise.all([...events, ...writes]).then(() => {
+  if (!roots.every((root, i) => read(root) === token+i)) process.exit(5);
+  clearTimeout(timeout);
+  console.log("watch-ok");
+}).catch(() => process.exit(4));
+"""
+
+
+def watch_edits(base, a, b, env):
+    result = run(["node", "-e", WATCH, str(a / "assets"), str(b / "assets")],
+                 base, env=env, timeout=10)
+    return result["code"] == 0 and result["stdout"].strip() == "watch-ok"
 
 
 def isolate(base: Path, env):
@@ -310,9 +387,13 @@ def isolate(base: Path, env):
     (a / "assets" / "marker.txt").write_text("changed-in-a\n")
     same = (b / "assets" / "marker.txt").read_text() == "marker-v1\n" and (base / "assets" / "marker.txt").read_text() == "marker-v1\n"
     leaked = (b / "only-a.txt").exists() or (base / "only-a.txt").exists()
-    git(base, "worktree", "remove", "--force", str(a), env=env)
-    git(base, "worktree", "remove", "--force", str(b), env=env)
-    return {"ok": same and not leaked, "peers_unchanged": same, "leaked": leaked}
+    (a / "assets" / "marker.txt").write_text("marker-v1\n")
+    watched = watch_edits(base, a, b, env)
+    same = same and (base / "assets" / "marker.txt").read_text() == "marker-v1\n"
+    removals = [git(base, "worktree", "remove", "--force", str(root), env=env) for root in (a, b)]
+    cleaned = all(row["code"] == 0 for row in removals)
+    return {"ok": same and not leaked and watched and cleaned, "peers_unchanged": same,
+            "leaked": leaked, "independent_watch_events": watched, "cleanup_ok": cleaned}
 
 
 def concurrency(base, cache, levels, cap, host):
@@ -334,7 +415,7 @@ def concurrency(base, cache, levels, cap, host):
                 rows = [fut.result() for fut in [pool.submit(sample_once, base, "clean", cache) for _ in range(n)]]
         passed = sum(1 for row in rows if row.get("valid"))
         reports.append({"requested": n, "kind": "measured", "ran": True, "parallel": n > 1,
-                        "seconds": round(time.perf_counter() - t0, 6), "valid": passed, "of": n, **detail})
+                        "seconds": round(time.perf_counter() - t0, 6), "valid": passed, "of": n, "results": summarize(rows), **detail})
         if passed != n:
             stop = True
     return reports
@@ -379,7 +460,17 @@ def main(argv=None):
         base = parent / "base"
         base.mkdir()
         t_prep = time.perf_counter()
-        write_fixture(base)
+        allowed, limits = resources_allow(1, host)
+        if not allowed or host["os"] not in ("Darwin", "Linux"):
+            emit({"ok": False, "layerfs_measured": False, "host": host, "limits": limits,
+                  "unsupported": [{"case": "baseline", "reason": "host or resource gate"}]})
+            return 2
+        try:
+            write_fixture(base)
+        except OSError as error:
+            emit({"ok": False, "layerfs_measured": False, "host": host,
+                  "unsupported": [{"case": "fixture", "reason": error.strerror}]})
+            return 2
         sha = init_repo(base, env)
         prep_s = round(time.perf_counter() - t_prep, 6)
         t_ref = time.perf_counter()
@@ -423,29 +514,27 @@ def main(argv=None):
         unsupported = [
             {"case": "layerfs", "reason": "not measured; no LayerFS command is invented or run"},
             {"case": "interrupted_mount", "reason": "git worktree has no mount step; not treated as a pass"},
-            {"case": "filesystem_watcher", "reason": "no watcher is started; incremental time is cargo only"},
             {"case": "second_os", "reason": "this process records only " + (host["os"] or "unknown")},
         ]
-        if host["os"] not in ("Linux", "Darwin"):
-            unsupported.append({"case": "os", "reason": "supported measurement hosts are Linux and macOS"})
         for missing in ("node", "cargo", "rustc"):
             if not tools[missing]["present"]:
                 unsupported.append({"case": missing, "reason": "not on PATH; no download attempted"})
         payload = {
             "experiment": "links17-airoom-git-worktree-half", "ok": not blockers, "layerfs_measured": False,
             "defaults_changed": False, "fixture": FIXTURE, "source_sha": sha, "source_sha_unchanged": end_sha == sha,
+            "lock_sha256": hashlib.sha256((base / "Cargo.lock").read_bytes()).hexdigest(),
+            "concurrency_cap": args.concurrency, "cargo_jobs": 1,
             "cache_policy": {"clean": "cargo target inside each worktree",
                              "cache": "shared CARGO_TARGET_DIR in the run temp dir",
                              "cargo_home": "redirected into the run temp dir", "network": "none; cargo --offline"},
             "host": host, "toolchain": tools, "samples": args.samples, "prepare_base_s": prep_s,
             "refresh_prepared_base_s": refresh_s, "refresh_ok": cloned["code"] == 0,
-            "prime_cold": {m: {"valid": primes[m].get("valid"), "metrics": primes[m].get("metrics"),
-                               "skipped": primes[m].get("skipped")} for m in primes},
+            "prime_cold": primes,
             "modes": modes, "isolation": iso, "concurrency": conc, "shared_cache_bytes": tree_size(cache),
             "child_rss_bytes": child_rss(), "unsupported": unsupported,
             "adoption": {"host": host["os"], "workload": "synthetic-rust-node-mobile", "decision": "no-adoption-change",
                          "git_fallback": "keep Git worktrees; this run does not change defaults",
-                         "break_even_reuse_count_cache_vs_clean": break_even(clean_m, cold_m, warm_m),
+                         "break_even_reuse_count_cache_vs_clean": None if blockers else break_even(clean_m, cold_m, warm_m),
                          "correctness_blockers": sorted(set(blockers)),
                          "note": "Break-even is cache-aware Git versus clean Git only. LayerFS was not measured."},
             "limitations": [

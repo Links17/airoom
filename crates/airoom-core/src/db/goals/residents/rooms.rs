@@ -346,3 +346,53 @@ impl Access<'_> {
         Ok(receipt)
     }
 }
+
+/// The trusted host supplies a fresh, action-specific grant for the authenticated
+/// requester. Never construct a grant from the message or the requested change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlGrant {
+    Context,
+    Pause,
+    Resume,
+    Cancel,
+}
+
+impl Access<'_> {
+    /// Apply or replay a control for the original request. Scope changes,
+    /// dispatch retries and approvals have separate policies and are excluded.
+    pub fn control(
+        &self,
+        source: &str,
+        revision: i64,
+        command: &crate::db::goals::commands::Command,
+        granted: ControlGrant,
+    ) -> Result<crate::db::goals::commands::Receipt> {
+        use crate::db::goals::{
+            commands::{self, Change},
+            current_version,
+        };
+        if !matches!(
+            (granted, &command.change),
+            (ControlGrant::Context, Change::AppendContext { .. })
+                | (ControlGrant::Pause, Change::Pause)
+                | (ControlGrant::Resume, Change::Resume)
+                | (ControlGrant::Cancel, Change::Cancel)
+        ) {
+            return Err(denied());
+        }
+        let mut guard = self.workspace.goals_mutex()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let fingerprint = self.verify_source(&tx, source, &command.goal)?;
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_room_intake
+             WHERE source=?1 AND room=?2 AND goal=?3 AND revision=?4
+               AND fingerprint=?5 AND detached=0)",
+            params![source, self.room, command.goal, revision, fingerprint],
+            |row| row.get(0),
+        )?;
+        if !live || current_version(&tx, &command.goal)?.1 != revision {
+            return Err(denied());
+        }
+        commands::apply_in(tx, command, Some((&fingerprint, revision)))
+    }
+}

@@ -203,11 +203,22 @@ fn state(conn: &Connection, id: &str) -> Result<State> {
 }
 
 pub(crate) fn apply(conn: &mut Connection, cmd: &Command) -> Result<Receipt> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    apply_in(tx, cmd, None)
+}
+
+// A room can use this ledger only after revalidating its own source and
+// action permission under this same write lock, including on replay.
+pub(super) fn apply_in(
+    tx: rusqlite::Transaction<'_>,
+    cmd: &Command,
+    room: Option<(&str, i64)>,
+) -> Result<Receipt> {
     if cmd.id.is_nil() {
         return Err(invalid("a unique command ID is required"));
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(receipt) = receipts::replay(&tx, cmd)? {
+    let hash = receipts::request_hash(cmd, room)?;
+    if let Some(receipt) = receipts::replay(&tx, cmd, &hash)? {
         return Ok(receipt);
     }
     let goal = load_snapshot(&tx, &cmd.goal, None)?;
@@ -265,7 +276,7 @@ pub(crate) fn apply(conn: &mut Connection, cmd: &Command) -> Result<Receipt> {
         control_version: supervision::settings(&tx, &goal.id, revision)?.version,
         cursor: feed::cursor(&tx)?,
     };
-    receipts::record(&tx, cmd, &receipt)?;
+    receipts::record(&tx, cmd, &receipt, &hash)?;
     tx.commit()?;
     Ok(receipt)
 }

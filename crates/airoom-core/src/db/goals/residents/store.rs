@@ -46,7 +46,7 @@ fn inc(v: i64) -> Result<i64> {
         .ok_or_else(|| AiRoomError::InvalidInput("revision overflow".to_string()))
 }
 
-fn ensure_editor(editor: &Editor) -> Result<()> {
+pub(super) fn ensure_editor(editor: &Editor) -> Result<()> {
     if editor.can_edit && !editor.actor.is_nil() {
         Ok(())
     } else {

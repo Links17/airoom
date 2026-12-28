@@ -39,7 +39,7 @@ fn invalid(reason: &str) -> AiRoomError {
     AiRoomError::InvalidInput(reason.into())
 }
 
-pub(super) fn status(conn: &Connection) -> Result<Status> {
+pub(crate) fn status(conn: &Connection) -> Result<Status> {
     Ok(match journal::current(conn)? {
         None => Status::Available,
         Some(stamp) if matches!(liveness::held(conn, stamp.instance), Ok(true)) => {
@@ -82,6 +82,15 @@ impl Owner {
 
     /// Called inside the same immediate transaction that records a launch.
     pub(super) fn check(&self, conn: &Connection, goal: &str) -> Result<()> {
+        if !self.ready(conn, goal)? {
+            return Err(invalid(
+                "reconcile previous host's pending attempt before dispatch",
+            ));
+        }
+        Ok(())
+    }
+
+    fn ready(&self, conn: &Connection, goal: &str) -> Result<bool> {
         if journal::current(conn)? != Some(self.stamp)
             || !liveness::held(conn, self.stamp.instance)?
         {
@@ -92,12 +101,7 @@ impl Owner {
              JOIN goal_attempts a ON a.trace=o.trace WHERE a.goal_id=?1 AND a.completion_json IS NULL
              AND NOT EXISTS(SELECT 1 FROM goal_replacements r WHERE r.previous=a.trace))",
             [goal],|row|row.get(0))?;
-        if blocked {
-            return Err(invalid(
-                "reconcile previous host's pending attempt before dispatch",
-            ));
-        }
-        Ok(())
+        Ok(!blocked)
     }
 
     fn release(&self) -> Result<()> {
@@ -129,6 +133,37 @@ impl WorkspaceDb {
             conn: Arc::new(Mutex::new(conn)),
             host: Session::default(),
         }
+    }
+
+    /// Only an explicit host may reserve or settle scheduled work. Re-open
+    /// the registered database independently to check the opaque host stamp.
+    pub(crate) fn scheduler_stamp(&self, registered: &Connection) -> Result<Stamp> {
+        let owner = self
+            .host
+            .host
+            .as_ref()
+            .ok_or_else(|| invalid("scheduler requires an execution host"))?;
+        let conn = self.goals_mutex()?;
+        if registered.path() != conn.path() || status(registered)? != Status::Active(owner.stamp) {
+            return Err(invalid("workspace execution authority lost"));
+        }
+        Ok(owner.stamp)
+    }
+
+    pub(crate) fn scheduler_ready(&self, goal: &str, revision: i64) -> Result<bool> {
+        let conn = self.goals_mutex()?;
+        if super::current_version(&conn, goal)?.1 != revision
+            || super::supervision::settings(&conn, goal, revision)?.control
+                != super::supervision::Control::Running
+        {
+            return Ok(false);
+        }
+        let owner = self
+            .host
+            .host
+            .as_ref()
+            .ok_or_else(|| invalid("scheduler requires an execution host"))?;
+        owner.ready(&conn, goal)
     }
 
     pub fn goal_authority(&self) -> Result<Status> {

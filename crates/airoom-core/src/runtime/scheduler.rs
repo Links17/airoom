@@ -452,10 +452,13 @@ impl Scheduler<'_> {
             if let Some(previous) = trace.previous {
                 resident::link(&tx, p, previous)?;
             }
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT INTO admission_traces(ticket,trace) VALUES(?1,?2)",
                 params![p.id.to_string(), trace.current],
             )?;
+            if inserted != 1 {
+                return Err(invalid("scheduled attempt trace was not recorded"));
+            }
         }
         ledger::save(
             &tx,

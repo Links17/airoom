@@ -350,6 +350,19 @@ fn settled_split_joins_children_preserves_prior_evidence_and_cannot_bypass_capac
     malformed[0].outputs = malformed[1].outputs.clone();
     assert!(s.split(&a.host, &parent, &malformed).is_err());
     assert_eq!(s.entries().unwrap().len(), 3);
+    // No join may be committed if even the last child was silently dropped.
+    s.db.execute_batch(
+        "CREATE TEMP TRIGGER skip_child BEFORE INSERT ON admission_units
+        WHEN NEW.unit='part1' BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let before = s.entries().unwrap();
+    assert!(
+        s.split(&a.host, &parent, &children).is_err(),
+        "committed a partial split"
+    );
+    assert_eq!(s.entries().unwrap(), before);
+    s.db.execute_batch("DROP TRIGGER skip_child").unwrap();
     s.split(&a.host, &parent, &children).unwrap();
     assert!(s.split(&a.host, &parent, &children).is_err());
     for child in children {
@@ -439,6 +452,23 @@ async fn scheduled_execution_pins_once_and_keeps_capacity_until_receipt_and_hand
         .execute(&a.host, &permit, pin("wrong"), &worker, "test", &cancel)
         .await
         .is_err());
+    s.db.execute_batch(
+        "CREATE TEMP TRIGGER skip_trace BEFORE INSERT ON admission_traces
+        BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let probe = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    probe.0.notify_one();
+    assert!(
+        s.execute(&a.host, &permit, pin("p"), &probe, "test", &cancel)
+            .await
+            .is_err(),
+        "launched without a durable trace"
+    );
+    assert_eq!(probe.1.load(Ordering::SeqCst), 0);
+    assert_eq!(other.attempt_trace(permit.id).unwrap(), None);
+    assert!(other.reserve(&[a.route()]).unwrap().is_none());
+    s.db.execute_batch("DROP TRIGGER skip_trace").unwrap();
     let attempt = pin("p");
     let trace = attempt.trace_id().to_owned();
     let mut run = Box::pin(s.execute(&a.host, &permit, attempt, &worker, "test", &cancel));
@@ -648,3 +678,79 @@ mod verification;
 
 mod intake;
 mod simulation_tests;
+
+#[tokio::test]
+async fn split_recovery_replans_a_cancelled_worker_and_joins_under_pressure() {
+    use scheduled_fixture::*;
+    let (dir, rt) = setup();
+    let a = Project::open(&rt, dir.path(), "a");
+    let mut limits = budget();
+    limits.storage = 2;
+    let mut s = rt.goal_scheduler(limits.clone()).unwrap();
+    let mut tasks = jobs(2, Role::Worker);
+    tasks[0].outputs = vec!["src/a".into(), "src/b".into(), "src/c".into()];
+    tasks[0].bytes = 1;
+    tasks[1].dependencies = vec!["u0".into()];
+    a.add(&mut s, &tasks);
+    let routes = [a.route()];
+    let parent = s.reserve(&routes).unwrap().unwrap();
+    let children: Vec<_> = tasks[0]
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(i, path)| Unit {
+            id: format!("part{i}"),
+            outputs: vec![path.clone()],
+            ..tasks[0].clone()
+        })
+        .collect();
+    let attempt = policy(&a, "p")
+        .pin_goal(
+            &a.goal,
+            &a.workspace,
+            Operation::Implement,
+            Operation::Implement,
+        )
+        .unwrap();
+    let trace = attempt.trace_id().to_owned();
+    let worker = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    let mut run = Box::pin(s.execute(&a.host, &parent, attempt, &worker, "test", &cancel));
+    assert!(futures::poll!(&mut run).is_pending());
+    cancel.cancel();
+    assert_eq!(
+        run.await.unwrap().text().unwrap_err(),
+        crate::execution::Failure::Cancelled
+    );
+    assert!(s.split(&a.host, &parent, &children).is_err());
+    s.settle(&a.host, &parent, clean(), Outcome::Aborted)
+        .unwrap();
+    let mut oversized = children.clone();
+    oversized[1].bytes = 3;
+    assert!(
+        s.split(&a.host, &parent, &oversized).is_err(),
+        "committed a permanently over-budget child"
+    );
+    s.split(&a.host, &parent, &children).unwrap();
+    let first = s.reserve(&routes).unwrap().unwrap();
+    let second = s.reserve(&routes).unwrap().unwrap();
+    assert!(s.reserve(&routes).unwrap().is_none());
+    drop(s);
+    let mut s = rt.goal_scheduler(limits).unwrap();
+    assert_eq!(
+        s.attempt_trace(parent.id).unwrap().as_deref(),
+        Some(trace.as_str())
+    );
+    assert!(s.reserve(&routes).unwrap().is_none());
+    let finish = |s: &mut Scheduler<'_>, p: &Permit, index: usize| {
+        assert_eq!(p.job.unit, children[index]);
+        s.observe(&a.host, p, Phase::Running).unwrap();
+        s.settle(&a.host, p, clean(), complete()).unwrap();
+    };
+    finish(&mut s, &second, 1);
+    let third = s.reserve(&routes).unwrap().unwrap();
+    finish(&mut s, &third, 2);
+    assert!(s.reserve(&routes).unwrap().is_none());
+    finish(&mut s, &first, 0);
+    assert_eq!(s.reserve(&routes).unwrap().unwrap().job.unit.id, "u1");
+}

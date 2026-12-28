@@ -61,6 +61,13 @@ impl Scheduler<'_> {
                 "split requires an aborted and fully released ticket",
             ));
         }
+        // Fresh resident writers also have Role::Worker. Replacing their full
+        // declaration with a join would break the trace-bound retry contract.
+        if let Some(trace) = ledger::trace(&tx, p.id)? {
+            if host.resident_dispatch(&trace)?.is_some() {
+                return Err(invalid("supervised writer requires a bound replacement"));
+            }
+        }
         let mut plan = ledger::plan(&tx, &j.workspace, &j.goal, j.revision)?;
         if plan.len() + children.len() > 4096 {
             return Err(invalid("expanded plan too large"));
@@ -85,6 +92,10 @@ impl Scheduler<'_> {
                 unit: unit.clone(),
                 ..j.clone()
             };
+            // Test each child alone. Temporary pressure only delays admission.
+            if !fits(&self.budget, &child, &[]) {
+                return Err(invalid("split child exceeds the configured budget"));
+            }
             if additions.iter().any(|a| conflicts(&child, a)) {
                 return Err(invalid("split would share a writer"));
             }

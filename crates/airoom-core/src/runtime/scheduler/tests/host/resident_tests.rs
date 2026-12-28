@@ -1145,3 +1145,118 @@ async fn room_notice_after_restart_is_atomic_and_never_acknowledges_the_owner() 
     assert_eq!(count(), 2);
     assert_eq!(worker.1.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn split_recovery_preserves_the_supervised_writer_and_its_retry() {
+    use crate::db::goals::supervision::{Action, Decision, Observation as Seen, Replacement};
+    let (dir, rt) = setup();
+    let a = Project::open(&rt, dir.path(), "a");
+    let binding = resident(&a.host);
+    let mut scheduler = rt.goal_scheduler(budget()).unwrap();
+    let mut plan = jobs(2, Role::Worker);
+    plan[0].outputs = vec!["src/a".into(), "src/b".into()];
+    plan[1].dependencies = vec![plan[0].id.clone()];
+    a.add(&mut scheduler, &plan);
+    let parent = scheduler.reserve(&[a.route()]).unwrap().unwrap();
+    let children: Vec<_> = parent
+        .job
+        .unit
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(n, path)| Unit {
+            id: format!("part{n}"),
+            outputs: vec![path.clone()],
+            ..parent.job.unit.clone()
+        })
+        .collect();
+    let policy = policy(&a, "p");
+    let worker = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    let mut run = Box::pin(scheduler.dispatch_resident(
+        &a.host,
+        &parent,
+        task(&a, &binding, &policy),
+        &worker,
+        &cancel,
+    ));
+    assert!(futures::poll!(&mut run).is_pending());
+    let mut observer = rt.goal_scheduler(budget()).unwrap();
+    let trace = observer.attempt_trace(parent.id).unwrap().unwrap();
+    let late = a.host.watch_dispatch(&trace).unwrap().next_ms.unwrap() + 1;
+    let mut due = observer
+        .supervision_plan(&a.workspace, &a.host, binding.id, late, |w| {
+            Ok((w.local_observation()?, None))
+        })
+        .unwrap();
+    assert_eq!(due.due.len(), 1);
+    let item = due.due.remove(0);
+    assert_eq!(item.status.recommendation, Action::RequestStop);
+    assert!(observer.split(&a.host, &parent, &children).is_err());
+    assert_eq!(
+        a.host
+            .intervene(&item.watch, item.observation, &"e".repeat(64), late)
+            .unwrap(),
+        Action::RequestStop
+    );
+    assert!(observer
+        .settle(&a.host, &parent, clean(), Outcome::Aborted)
+        .is_err());
+    assert_eq!(run.await.unwrap().text().unwrap_err(), Failure::Cancelled);
+    observer
+        .settle(&a.host, &parent, clean(), Outcome::Aborted)
+        .unwrap();
+    drop(observer);
+    let mut resumed = rt.goal_scheduler(budget()).unwrap();
+    let before = resumed.entries().unwrap();
+    assert!(
+        resumed.split(&a.host, &parent, &children).is_err(),
+        "split severed the resident retry link"
+    );
+    assert_eq!(resumed.entries().unwrap(), before);
+    assert!(resumed.reserve(&[a.route()]).unwrap().is_none());
+    let pending = a.host.watch_dispatch(&trace).unwrap();
+    assert!(pending.dispatch.delivered_ms.is_none());
+    assert!(pending.dispatch.decision.is_none());
+    a.host.confirm_owner_delivery(&trace, binding.id).unwrap();
+    a.host
+        .decide_worker_output(&trace, binding.id, Decision::Rejected)
+        .unwrap();
+    let watch = a.host.watch_dispatch(&trace).unwrap();
+    assert!(resumed.split(&a.host, &parent, &children).is_err());
+    let retry = Unit {
+        id: "retry".into(),
+        role: Role::Retry,
+        ..parent.job.unit.clone()
+    };
+    a.add(&mut resumed, &[retry]);
+    let permit = resumed.reserve(&[a.route()]).unwrap().unwrap();
+    let mut replacement = task(&a, &binding, &policy);
+    replacement.job.now_ms = watch.dispatch.decided_ms.unwrap().max(late) + 1;
+    let proof = "a".repeat(64);
+    replacement.retry = Some(Replacement {
+        watch: &watch,
+        observation: Seen::Stopped(watch.key),
+        proof: &proof,
+    });
+    worker.0.notify_one();
+    let receipt = resumed
+        .dispatch_resident(&a.host, &permit, replacement, &worker, &cancel)
+        .await
+        .unwrap();
+    assert!(receipt.text().is_ok());
+    assert_ne!(receipt.attempt().trace_id(), trace);
+    assert_eq!(worker.1.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        resumed.attempt_trace(parent.id).unwrap().as_deref(),
+        Some(trace.as_str())
+    );
+    assert!(resumed.reserve(&[a.route()]).unwrap().is_none());
+    resumed
+        .settle(&a.host, &permit, clean(), complete())
+        .unwrap();
+    assert_eq!(
+        resumed.reserve(&[a.route()]).unwrap().unwrap().job.unit.id,
+        "u1"
+    );
+}

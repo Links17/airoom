@@ -57,8 +57,11 @@ pub(super) fn plan(
 
 pub(super) fn enqueue(db: &Connection, j: &Job) -> Result<()> {
     pins::check_refs(db, &j.unit)?;
-    db.execute("INSERT INTO admission_units(workspace,goal,revision,unit,job,state) VALUES(?1,?2,?3,?4,?5,?6)",
+    let inserted = db.execute("INSERT INTO admission_units(workspace,goal,revision,unit,job,state) VALUES(?1,?2,?3,?4,?5,?6)",
         params![j.workspace,j.goal,j.revision,j.unit.id,serde_json::to_string(j)?,serde_json::to_string(&State::Queued)?])?;
+    if inserted != 1 {
+        return Err(invalid("scheduler assignment was not recorded"));
+    }
     Ok(())
 }
 

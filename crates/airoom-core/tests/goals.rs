@@ -532,3 +532,7 @@ mod startup;
 mod commands;
 #[path = "goals/authority.rs"]
 mod authority;
+
+#[cfg(unix)]
+#[path = "goals/room_isolation.rs"]
+mod room_isolation;

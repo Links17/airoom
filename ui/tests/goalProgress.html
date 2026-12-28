@@ -55,7 +55,20 @@
       })));
     }
     requests.push([url, options?.method || 'GET']);
-    return new Promise(resolve => pending.push(data => resolve(new Response(JSON.stringify(data)))));
+    return new Promise(resolve => pending.push(data => {
+      // Let the test wait for the client to consume a late response.
+      const response = new Response(JSON.stringify(data));
+      const read = response.text.bind(response);
+      const consumed = new Promise(done => {
+        response.text = async () => {
+          const body = await read();
+          done();
+          return body;
+        };
+      });
+      resolve(response);
+      return consumed;
+    }));
   };
   try {
     for (const zh of [false, true]) {
@@ -86,7 +99,22 @@
       assert(!text().includes('Compact layout?'), 'stale decision appeared on a newer revision');
       button(zh ? '关闭' : 'Close').click();
       await waitFor(() => !document.querySelector('dialog'));
-      assert(requests.length === before + 3, 'unexpected write or duplicate read');
+      // Leave a read in flight, close, and reopen with a different response.
+      button(title).click();
+      await waitFor(() => pending.length && document.querySelector('dialog'));
+      const late = pending.shift();
+      button(zh ? '关闭' : 'Close').click();
+      await waitFor(() => !document.querySelector('dialog'));
+      button(title).click();
+      await waitFor(() => pending.length);
+      pending.shift()([{ ...mobile, title: 'Current result' }]);
+      await waitFor(() => text().includes('Current result'));
+      await late([{ ...mobile, title: 'Discarded result' }]);
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+      assert(text().includes('Current result') && !text().includes('Discarded result'), 'late read replaced current data');
+      button(zh ? '关闭' : 'Close').click();
+      await waitFor(() => !document.querySelector('dialog'));
+      assert(requests.length === before + 5, 'unexpected write or duplicate read');
     }
     assert(requests.every(([url, method]) => method === 'GET' && url === '/api/workspaces/one%20two/goal_progress'), 'unexpected call');
     assert(syncReads.length >= 2 && syncReads[0].after === null, 'missing initial sync');

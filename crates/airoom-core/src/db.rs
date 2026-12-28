@@ -1446,7 +1446,7 @@ impl WorkspaceDb {
             ApprovalStatus::Rejected => "rejected",
         };
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO approvals (id, workspace_id, room_id, message_id, agent_id, agent_name, tool_name, arguments_json, description, kind, options_json, selected_option, status, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
@@ -1466,6 +1466,9 @@ impl WorkspaceDb {
                 approval.created_at,
             ],
         )?;
+        if inserted != 1 {
+            return Err(AiRoomError::InvalidInput("Approval request was not saved".into()));
+        }
         Ok(())
     }
 
@@ -1532,15 +1535,21 @@ impl WorkspaceDb {
         selected_option: Option<&str>,
     ) -> Result<()> {
         let status_str = match status {
-            ApprovalStatus::Pending => "pending",
+            ApprovalStatus::Pending => {
+                return Err(AiRoomError::InvalidInput("Expected a final approval decision".into()));
+            }
             ApprovalStatus::Approved => "approved",
             ApprovalStatus::Rejected => "rejected",
         };
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE approvals SET status = ?2, selected_option = COALESCE(?3, selected_option) WHERE id = ?1",
+        // The first response wins, including when two clients answer together.
+        let changed = conn.execute(
+            "UPDATE approvals SET status = ?2, selected_option = COALESCE(?3, selected_option) WHERE id = ?1 AND status = 'pending'",
             params![approval_id, status_str, selected_option],
         )?;
+        if changed != 1 {
+            return Err(AiRoomError::InvalidInput("Approval was not recorded or has already been resolved".into()));
+        }
         Ok(())
     }
 

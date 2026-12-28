@@ -1,7 +1,10 @@
 use super::*;
+
+pub(super) const MAX_UNITS: usize = 4096;
+
 pub(super) fn validate_graph(units: &[Unit]) -> Result<()> {
     let n = units.len();
-    if n == 0 || n > 4096 {
+    if n == 0 || n > MAX_UNITS {
         return Err(invalid(&format!("unit count {} outside 1..=4096", n)));
     }
     let mut by_id: BTreeMap<String, usize> = BTreeMap::new();

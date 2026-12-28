@@ -21,6 +21,19 @@ Call `AppRuntime::goal_scheduler` with a `Budget`. All connections using this gl
 6. After an ordinary writer aborts and settles, call `split` with independent children that partition its declared outputs exactly once. Each child must fit the configured budget on its own and inherit the original constraints. The scheduler records the entire split in one transaction. Children compete for available capacity, so even a valid plan can run in waves. Existing dependents wait for every child. Completed siblings and the original trace keep their evidence.
 7. For a supervised resident, recover the dispatch by its recorded trace even if the role is `Worker`. A timeout or cancellation grants no permission to split that assignment. Reconcile the result with its owner and use the bound replacement path when authorized. This preserves the complete resource declaration and the original retry chain across restarts.
 
+## Choosing how many workers to request
+
+For an ordinary aborted writer, the trusted host can call `split_adaptive` after settlement. Use this only when the outputs are independently verifiable. Supply the original permit, a list of fresh child IDs in preference order, one positive duration estimate in milliseconds for each output path, and the total coordination cost **per additional worker** in milliseconds. Update estimates from comparable completed work. Keep coupled changes together. The host remains responsible for semantic dependencies that are invisible in the declared paths.
+
+The scheduler considers widths up to the smaller of the ID count and output count, within the current shared budget. It charges every child for the original pool, storage and mounts. Held attempts, including those with unknown termination, and retained storage still count. For each width it assigns the longest remaining output to the least loaded worker. Path order and then worker order break ties. The estimate adds coordination time to the slowest worker. This heuristic favors fewer workers on equal estimates.
+
+For example, outputs estimated at 8, 7, 6 and 5 ms take 26 ms in sequence. With four slots and 3 ms per additional worker, two workers take an estimated 16 ms, compared with 17 ms for either three or four. At 13 ms of overhead, two workers tie the original and the queue stays unchanged.
+
+- `CapacityLimited` leaves the ticket aborted. Reconsider on a capacity change.
+- `NoGain` also leaves it aborted. New estimates or a different permitted width can justify reconsideration. Neither outcome starts a replacement.
+- `Split` reports the worker count and both time estimates. The transaction appends the children and records the join. Actual admission still requires `reserve`, so a competing project can delay a child. Reopen the ledger to recover the committed assignments.
+- Invalid estimates, overlapping paths, missing required design decisions or a supervised dispatch reject the operation. No worker inherits a new permission.
+
 ## Current integration boundary
 
 Text execution is available through the scheduler API. Hosts opt in to scheduled engineering dispatch explicitly. Older direct entry points do not reserve capacity automatically. The supervised checkout path supports local Git and registered lease providers. Real mount inspection and physical garbage collection remain outside this API. The host must never manufacture cleanup evidence from a timeout. No real mount or device is required by the scheduler tests.

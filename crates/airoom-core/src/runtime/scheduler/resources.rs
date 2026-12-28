@@ -20,7 +20,7 @@ pub(super) fn conflicts(a: &Job, b: &Job) -> bool {
         .any(|b| left.inputs.iter().any(|a| path_overlap(a, b)))
 }
 
-fn path_overlap(a: &str, b: &str) -> bool {
+pub(super) fn path_overlap(a: &str, b: &str) -> bool {
     use std::path::Path;
     Path::new(a).starts_with(b) || Path::new(b).starts_with(a)
 }
@@ -40,8 +40,34 @@ mod tests {
         assert!(!path_overlap("src/a", "bin/a"));
     }
 }
+
+pub(super) fn available(configured: &Budget, entries: &[Entry]) -> Result<(Budget, Vec<Job>)> {
+    let mut budget = configured.clone();
+    let mut held = Vec::new();
+    for entry in entries {
+        match entry.state {
+            State::Held { .. } => held.push(entry.job.clone()),
+            State::Finished { retained: true, .. } => {
+                budget.storage = budget
+                    .storage
+                    .checked_sub(entry.job.unit.bytes)
+                    .ok_or_else(|| invalid("retained storage exceeds budget"))?;
+            }
+            _ => {}
+        }
+    }
+    Ok((budget, held))
+}
+
 pub(super) fn fits(b: &Budget, candidate: &Job, held: &[Job]) -> bool {
-    if held.len() >= usize::from(b.team.min(50).min(b.host))
+    fits_width(b, candidate, held, 1)
+}
+
+// For a planner-verified disjoint partition, each writer inherits the
+// parent's full resource charge. Together they touch exactly its paths.
+pub(super) fn fits_width(b: &Budget, candidate: &Job, held: &[Job], width: usize) -> bool {
+    if width == 0
+        || width > usize::from(b.team.min(50).min(b.host)).saturating_sub(held.len())
         || held.iter().any(|other| conflicts(candidate, other))
     {
         return false;
@@ -50,7 +76,7 @@ pub(super) fn fits(b: &Budget, candidate: &Job, held: &[Job]) -> bool {
     // checked arithmetic even when there is only one other reservation.
     let (mut writers, mut verification, mut mounts, mut bytes) = (0u16, 0u16, 0u32, 0u64);
     let mut pools = BTreeMap::<&str, u16>::new();
-    for job in std::iter::once(candidate).chain(held) {
+    for job in std::iter::repeat(candidate).take(width).chain(held) {
         let unit = &job.unit;
         let count = pools.entry(&unit.pool).or_default();
         *count += 1;

@@ -754,3 +754,5 @@ async fn split_recovery_replans_a_cancelled_worker_and_joins_under_pressure() {
     finish(&mut s, &first, 0);
     assert_eq!(s.reserve(&routes).unwrap().unwrap().job.unit.id, "u1");
 }
+
+mod fanout_tests;

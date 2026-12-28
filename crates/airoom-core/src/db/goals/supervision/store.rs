@@ -12,10 +12,19 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 
 // All event processing runs in the caller's immediate transaction.
 pub(super) fn save(tx: &Transaction<'_>, state: &Dispatch) -> Result<()> {
-    if tx.execute(
-        "UPDATE goal_dispatches SET state_json=?2 WHERE trace=?1",
-        params![state.trace, serde_json::to_string(state)?],
-    )? != 1
+    // SQLite fires the goal feed trigger even on identical UPDATEs. Skip
+    // those writes without treating a lost dispatch as successful replay.
+    let json = serde_json::to_string(state)?;
+    let changed = tx.execute(
+        "UPDATE goal_dispatches SET state_json=?2 WHERE trace=?1 AND state_json<>?2",
+        params![state.trace, json],
+    )?;
+    if changed == 0
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_dispatches WHERE trace=?1 AND state_json=?2)",
+            params![state.trace, json],
+            |row| row.get::<_, bool>(0),
+        )?
     {
         return Err(invalid("lost writer dispatch"));
     }

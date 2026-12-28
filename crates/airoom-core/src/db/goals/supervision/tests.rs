@@ -366,3 +366,37 @@ mod intervention_tests {
         );
     }
 }
+
+#[test]
+fn replay_does_not_mask_a_missing_dispatch_or_a_suppressed_write() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE goal_attempts(trace TEXT PRIMARY KEY);
+        INSERT INTO goal_attempts(trace) VALUES('t');",
+    )
+    .unwrap();
+    store::migrate(&db).unwrap();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let mut state = dispatch(Uuid::new_v4());
+    assert!(store::save(&tx, &state).is_err());
+    tx.execute(
+        "INSERT INTO goal_dispatches(trace,id,state_json) VALUES(?1,?2,?3)",
+        rusqlite::params![
+            state.trace,
+            state.id.to_string(),
+            serde_json::to_string(&state).unwrap()
+        ],
+    )
+    .unwrap();
+    let before = tx.total_changes();
+    store::save(&tx, &state).unwrap();
+    assert_eq!(tx.total_changes(), before);
+    tx.execute_batch(
+        "CREATE TRIGGER suppress BEFORE UPDATE ON goal_dispatches BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    state.apply(Event::Acknowledge, 101).unwrap();
+    assert!(store::save(&tx, &state).is_err());
+}

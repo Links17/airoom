@@ -737,19 +737,32 @@ async fn delivery_survives_lost_decision_and_replays_are_idempotent() {
         .await
         .unwrap();
     let trace = receipt.attempt().trace_id();
+    let before_delivery = db.goal_frame(None).unwrap().cursor;
     db.confirm_owner_delivery(trace, one.id).unwrap();
+    let delivered = db.goal_frame(None).unwrap().cursor;
+    assert_eq!(delivered.seq, before_delivery.seq + 1);
     drop(db);
     let db = reopen(&dir);
     let waiting = db.resident_dispatch(trace).unwrap().unwrap();
     assert_eq!(waiting.inspect(i64::MAX).stage, Stage::Verify);
     assert_eq!(waiting.decision, None);
+    assert_eq!(db.goal_frame(None).unwrap().cursor, delivered);
+    assert!(db.confirm_owner_delivery(trace, Uuid::new_v4()).is_err());
     db.confirm_owner_delivery(trace, one.id).unwrap();
+    let replay = db.goal_frame(Some(&delivered)).unwrap();
+    assert_eq!(
+        replay.cursor, delivered,
+        "a duplicate delivery woke clients"
+    );
+    assert!(replay.events.is_empty() && replay.goals.is_empty());
     assert_eq!(db.pending_dispatches().unwrap(), vec![waiting]);
     assert!(db
         .decide_worker_output(trace, Uuid::new_v4(), Decision::Accepted)
         .is_err());
     db.decide_worker_output(trace, one.id, Decision::Accepted)
         .unwrap();
+    let decided = db.goal_frame(None).unwrap().cursor;
+    assert_eq!(decided.seq, delivered.seq + 1);
     let other = reopen(&dir);
     let settled = other.resident_dispatch(trace).unwrap().unwrap();
     assert!(other.pending_dispatches().unwrap().is_empty());
@@ -759,7 +772,19 @@ async fn delivery_survives_lost_decision_and_replays_are_idempotent() {
     assert!(other
         .decide_worker_output(trace, one.id, Decision::Rejected)
         .is_err());
+    assert!(other.confirm_owner_delivery(trace, Uuid::new_v4()).is_err());
+    assert!(other
+        .decide_worker_output(trace, Uuid::new_v4(), Decision::Accepted)
+        .is_err());
+    assert!(other.pending_dispatches().unwrap().is_empty());
+    other.confirm_owner_delivery(trace, one.id).unwrap();
     assert_eq!(db.resident_dispatch(trace).unwrap(), Some(settled));
+    let replay = other.goal_frame(Some(&decided)).unwrap();
+    assert_eq!(
+        replay.cursor, decided,
+        "a duplicate owner decision woke clients"
+    );
+    assert!(replay.events.is_empty() && replay.goals.is_empty());
     assert!(db.goal_snapshot(&goal.id, None).unwrap().checks.is_empty());
 }
 

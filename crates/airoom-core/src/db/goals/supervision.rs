@@ -8,6 +8,15 @@ pub(super) use intervention::{activate, replace};
 pub use intervention::{Action, Observation, Replacement, RunKey, Watch};
 use policy::advise;
 const MAX_RETRIES: u8 = 2;
+impl Watch {
+    pub fn remaining_replacements(&self) -> u8 {
+        if self.dispatch.generation.is_some() {
+            0
+        } else {
+            MAX_RETRIES.saturating_sub(self.replacements)
+        }
+    }
+}
 mod store;
 pub(super) use store::load as dispatch_in;
 #[cfg(test)]

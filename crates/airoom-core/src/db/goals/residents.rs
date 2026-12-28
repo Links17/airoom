@@ -4,6 +4,7 @@ mod dispatch;
 mod mission;
 pub mod rooms;
 mod store;
+pub mod wake;
 
 use super::{load_snapshot, WorkspaceDb};
 pub use dispatch::{
@@ -15,6 +16,7 @@ pub use store::{Audit, Change};
 use uuid::Uuid;
 
 pub(super) fn migrate(conn: &rusqlite::Connection) -> crate::error::Result<()> {
+    wake::migrate(conn)?;
     store::migrate(conn)?;
     dispatch::migrate(conn)?;
     rooms::migrate(conn)

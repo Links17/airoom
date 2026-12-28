@@ -7,7 +7,7 @@ use crate::{
         leases::Lease,
         plan::{Condition, Context},
         reports::{import_report, Expected},
-        residents::{BugJob, RepairOutput, RepairRequest, Verification},
+        residents::{rooms::DispatchGrant, BugJob, RepairOutput, RepairRequest, Verification},
         verification::{reconcile::Action, verify_tree, Batch},
         worktrees::provider::{GitProvider, WorkspaceProvider},
     },
@@ -37,6 +37,50 @@ impl Scheduler<'_> {
         task: RepairTask<'_>,
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
+    ) -> Result<(Lease, RepairOutput)> {
+        self.dispatch_repair_for(host, p, provider, task, transport, cancel, None)
+            .await
+    }
+
+    /// A room may transfer its current writer only with a fresh authenticated
+    /// grant and explicit authority to use the reviewed repair path.
+    pub async fn dispatch_room_repair(
+        &mut self,
+        p: &Permit,
+        grant: &DispatchGrant<'_>,
+        can_repair: bool,
+        provider: &GitProvider<'_>,
+        task: RepairTask<'_>,
+        transport: &dyn TextTransport,
+        cancel: &CancellationToken,
+    ) -> Result<(Lease, RepairOutput)> {
+        if !can_repair {
+            return Err(invalid("room repair permission required"));
+        }
+        let host = grant.access.workspace;
+        check_host(self.runtime, &p.job.workspace, host)?;
+        grant.preflight(&p.job.goal, p.job.revision, &task.job, true)?;
+        self.dispatch_repair_for(
+            host,
+            p,
+            provider,
+            task,
+            transport,
+            cancel,
+            Some((grant, p.id)),
+        )
+        .await
+    }
+
+    async fn dispatch_repair_for(
+        &mut self,
+        host: &WorkspaceDb,
+        p: &Permit,
+        provider: &GitProvider<'_>,
+        task: RepairTask<'_>,
+        transport: &dyn TextTransport,
+        cancel: &CancellationToken,
+        room: Option<(&DispatchGrant<'_>, Uuid)>,
     ) -> Result<(Lease, RepairOutput)> {
         let b = task.batch;
         let job = &p.job;
@@ -113,15 +157,14 @@ impl Scheduler<'_> {
         let output = host
             .dispatch_bound_repair(
                 &goal,
-                BugJob {
-                    approved_input: &input,
-                    ..task.job
-                },
+                task.job,
                 request,
                 task.policy,
                 transport,
                 cancel,
                 Some(b.id()),
+                room,
+                &input,
                 |attempt| {
                     if attempt.project() != job.workspace
                         || attempt.operation() != Operation::Implement

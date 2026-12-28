@@ -202,6 +202,10 @@ impl WorkspaceDb {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         writer(&tx, b, trace)?;
         tx.execute(
+            "UPDATE goal_room_runs SET verified_version=NULL WHERE trace=?1",
+            [trace],
+        )?;
+        tx.execute(
             "INSERT INTO candidate_critiques(batch,writer,owner_json) VALUES(?1,?2,?3)",
             params![b.id().to_string(), trace, serde_json::to_string(owner)?],
         )?;

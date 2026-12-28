@@ -2,7 +2,10 @@
 //! launch policy. The scheduler never changes mission or retry permissions.
 use super::*;
 use crate::{
-    db::goals::{residents::BugJob, supervision::Replacement},
+    db::goals::{
+        residents::{rooms::DispatchGrant, BugJob},
+        supervision::Replacement,
+    },
     execution::{Attempt, Operation, Policy, Receipt, TextTransport},
 };
 use tokio_util::sync::CancellationToken;
@@ -90,6 +93,36 @@ impl Scheduler<'_> {
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
     ) -> Result<Receipt> {
+        self.dispatch_for(host, p, task, transport, cancel, None)
+            .await
+    }
+
+    /// No automatic dispatch from a receipt. Require separate, authenticated
+    /// host permission and revalidate inside the writer transaction.
+    pub async fn dispatch_room(
+        &mut self,
+        p: &Permit,
+        grant: &DispatchGrant<'_>,
+        task: ResidentTask<'_>,
+        transport: &dyn TextTransport,
+        cancel: &CancellationToken,
+    ) -> Result<Receipt> {
+        let host = grant.access.workspace;
+        check_host(self.runtime, &p.job.workspace, host)?;
+        grant.preflight(&p.job.goal, p.job.revision, &task.job, task.retry.is_some())?;
+        self.dispatch_for(host, p, task, transport, cancel, Some((grant, p.id)))
+            .await
+    }
+
+    async fn dispatch_for(
+        &mut self,
+        host: &WorkspaceDb,
+        p: &Permit,
+        task: ResidentTask<'_>,
+        transport: &dyn TextTransport,
+        cancel: &CancellationToken,
+        room: Option<(&DispatchGrant<'_>, Uuid)>,
+    ) -> Result<Receipt> {
         if task.job.project != p.job.workspace
             || !matches!(
                 (p.job.unit.role, task.retry.is_some()),
@@ -110,6 +143,7 @@ impl Scheduler<'_> {
             task.retry,
             transport,
             cancel,
+            room,
             |attempt| {
                 validate_job(p, attempt)?;
                 self.transition(

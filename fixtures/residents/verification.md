@@ -49,3 +49,9 @@ For a repair, reserve one writer with the exact approved output path, mount and 
 Freeze the resulting commit and collect new evidence and a new blind assessment. Only a fresh independent check of the exact pending attempt consumes a round. A different budget supplied on replay cannot enlarge the existing ledger. Once strict critique starts, creating a new batch or using a legacy repair or review call cannot bypass it for that goal revision.
 
 The local scenarios in `candidate_cycle` run a fake implementer and reviewer against disposable Git repositories. They check the correction, a disagreement without independent reproduction, and escalation after two failed corrections. The test harness acts as the trusted supervisor for patch transfer and cleanup. Production intake, automatic patch approval and platform review remain outside this API.
+
+## Room-bound repairs
+
+For a writer claimed in a project room, use `dispatch_room_repair`. The host supplies the authenticated source, its original acknowledgement, current binding, explicit retry grant and repair permission. Preflight runs before lease allocation. The workspace transaction rechecks the original message and owner when it links the successor ticket. The implementation receives the original approved request with the structured repair context. Only the actual input digest enters the supervision ledger.
+
+The room retains both run IDs. Only the current verified writer may receive local signoff. Beginning a replacement verification generation invalidates that signoff, including when the Git SHA is unchanged. The room test exercises rejection, a reviewed one-file correction, fresh technical checks and model critique, local signoff and later invalidation.

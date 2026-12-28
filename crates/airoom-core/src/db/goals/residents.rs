@@ -2,6 +2,7 @@
 //! are data. Only the trusted host can authenticate an editor or grant a run.
 mod dispatch;
 mod mission;
+pub mod rooms;
 mod store;
 
 use super::{load_snapshot, WorkspaceDb};
@@ -15,7 +16,8 @@ use uuid::Uuid;
 
 pub(super) fn migrate(conn: &rusqlite::Connection) -> crate::error::Result<()> {
     store::migrate(conn)?;
-    dispatch::migrate(conn)
+    dispatch::migrate(conn)?;
+    rooms::migrate(conn)
 }
 
 /// Constructed by the host, never deserialized from a model or imported text.

@@ -1,4 +1,6 @@
+use super::super::super::resident_tests::setup_room;
 use super::*;
+use crate::db::goals::residents::rooms::{Access, DispatchGrant, Phase as RoomPhase};
 use crate::db::goals::{
     plan::Condition, repair::Terminal, reports::Expected, residents::Verification,
     verification::reconcile::Action, worktrees::provider::WorkspaceProvider,
@@ -50,18 +52,23 @@ fn artifact(b: &Batch, i: usize, answer: &str, pass: bool) -> Vec<u8> {
 
 #[tokio::test]
 async fn reject_repair_and_review_the_new_head() {
-    cycle(&["41", "42"], false).await
+    cycle(&["41", "42"], false, false).await
 }
 #[tokio::test]
 async fn failed_last_attempt_escalates_with_both_evidence_digests() {
-    cycle(&["41", "43", "44"], false).await
+    cycle(&["41", "43", "44"], false, false).await
 }
 #[tokio::test]
 async fn reviewer_rejection_alone_never_starts_a_repair() {
-    cycle(&["41"], true).await
+    cycle(&["41"], true, false).await
 }
 
-async fn cycle(values: &[&str], technical_pass: bool) {
+#[tokio::test]
+async fn room_repair_keeps_both_runs_and_requires_a_new_signoff() {
+    cycle(&["41", "42"], false, true).await
+}
+
+async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
     let (dir, rt) = setup();
     let (mut a, repo, pool) = fixture(dir.path(), &rt);
     let mut spec = a.goal.spec.clone();
@@ -72,6 +79,34 @@ async fn cycle(values: &[&str], technical_pass: bool) {
         .unwrap();
     let mut s = rt.goal_scheduler(budget()).unwrap();
     let binding = resident(&a.host);
+    let room = if in_room {
+        setup_room(&mut a)
+    } else {
+        String::new()
+    };
+    let ids = [binding.id];
+    let access = Access {
+        workspace: &a.host,
+        room: &room,
+        actor: None,
+        member: true,
+        can_request: true,
+        roster: &ids,
+    };
+    let grant = if in_room {
+        let receipt = access
+            .receive("source", &a.goal.id, a.goal.revision, &ids, 12)
+            .unwrap();
+        Some(DispatchGrant {
+            access: &access,
+            source: "source",
+            acknowledgement: receipt.acknowledgement.unwrap(),
+            can_dispatch: true,
+            can_retry: true,
+        })
+    } else {
+        None
+    };
     let policy = policy(&a, "p");
     let cancel = CancellationToken::new();
     let db = rt
@@ -82,10 +117,17 @@ async fn cycle(values: &[&str], technical_pass: bool) {
     worker.0.notify_one();
     a.add(&mut s, &jobs(1, Role::Worker));
     let p = s.reserve(&[a.route()]).unwrap().unwrap();
-    let receipt = s
-        .dispatch_resident(&a.host, &p, task(&a, &binding, &policy), &worker, &cancel)
-        .await
-        .unwrap();
+    let receipt = match &grant {
+        Some(g) => {
+            s.dispatch_room(&p, g, task(&a, &binding, &policy), &worker, &cancel)
+                .await
+        }
+        None => {
+            s.dispatch_resident(&a.host, &p, task(&a, &binding, &policy), &worker, &cancel)
+                .await
+        }
+    }
+    .unwrap();
     let mut trace = receipt.attempt().trace_id().to_string();
     a.host.confirm_owner_delivery(&trace, binding.id).unwrap();
     a.host
@@ -276,6 +318,43 @@ async fn cycle(values: &[&str], technical_pass: bool) {
             assert_eq!(ledger.terminal(), Some(&Terminal::Accepted));
             assert!(report.ready_for_review());
             review.unwrap();
+            if in_room {
+                let progress = || access.progress(&a.goal.id, "source", 15).unwrap();
+                let current = progress();
+                assert_eq!(current.runs.len(), 2);
+                let old = &current.runs[0];
+                let new = &current.runs[1];
+                assert!(!old.active_writer);
+                assert!(new.active_writer);
+                assert_eq!(new.trace, trace);
+                assert_eq!(new.phase, RoomPhase::Verified);
+                assert_eq!(new.evidence.len(), 2);
+                assert!(access
+                    .accept_verified("source", old.event, a.goal.version, &repo, true, 15)
+                    .is_err());
+                access
+                    .accept_verified("source", new.event, a.goal.version, &repo, true, 15)
+                    .unwrap();
+                assert_eq!(progress().runs[1].phase, RoomPhase::Accepted);
+                s.begin_verification(
+                    &a.workspace,
+                    &a.host,
+                    &a.goal,
+                    plan(&a, &repo),
+                    Some(b.id()),
+                    &repo,
+                )
+                .unwrap();
+                assert!(progress().runs[1].acceptance.is_none());
+                assert!(access
+                    .accept_verified("source", new.event, a.goal.version, &repo, true, 15)
+                    .is_err());
+                assert!(a
+                    .host
+                    .review_resident_bug(&a.goal, &trace, &repo, &checks)
+                    .is_err());
+                return;
+            }
             s.verified_candidate(&a.workspace, &a.host, &b, &repo)
                 .unwrap();
             return;
@@ -328,17 +407,29 @@ async fn cycle(values: &[&str], technical_pass: bool) {
             .await
             .is_err());
         assert!(s.checkout_status(p.id).unwrap().is_none());
-        let (lease, output) = s
-            .dispatch_candidate_repair(
-                &a.host,
-                &p,
-                &provider,
-                request(),
-                &Fix(value, after),
-                &cancel,
-            )
-            .await
-            .unwrap();
+        let fix = Fix(value, after);
+        let (lease, output) = match &grant {
+            Some(g) => {
+                assert!(s
+                    .dispatch_room_repair(&p, g, false, &provider, request(), &fix, &cancel)
+                    .await
+                    .is_err());
+                let mut bad = request();
+                bad.job.approved_input = "swapped";
+                assert!(s
+                    .dispatch_room_repair(&p, g, true, &provider, bad, &fix, &cancel)
+                    .await
+                    .is_err());
+                assert!(s.checkout_status(p.id).unwrap().is_none());
+                s.dispatch_room_repair(&p, g, true, &provider, request(), &fix, &cancel)
+                    .await
+            }
+            None => {
+                s.dispatch_candidate_repair(&a.host, &p, &provider, request(), &fix, &cancel)
+                    .await
+            }
+        }
+        .unwrap();
         let next = output.receipt().attempt().trace_id().to_owned();
         assert_eq!(
             s.attempt_trace(p.id).unwrap().as_deref(),

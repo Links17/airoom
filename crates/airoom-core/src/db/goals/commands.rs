@@ -2,6 +2,7 @@
 //! at a trusted host. Reading a frame never reserves an execution slot.
 mod feed;
 mod pending;
+pub(super) use pending::pending as pending_in;
 pub use pending::Prompt;
 mod receipts;
 use super::{
@@ -139,6 +140,17 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             "deadline",
             "goal_decision_deadlines",
             "SELECT id,version FROM goals WHERE id=NEW.goal_id AND revision=NEW.revision",
+        ),
+        (
+            "room_request",
+            "goal_room_intake",
+            "SELECT id,version FROM goals WHERE id=NEW.goal AND revision=NEW.revision",
+        ),
+        (
+            "room_run",
+            "goal_room_runs",
+            "SELECT g.id,g.version FROM goals g JOIN goal_room_intake i
+             ON g.id=i.goal AND g.revision=i.revision WHERE i.source=NEW.source",
         ),
         (
             "worker",

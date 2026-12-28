@@ -156,6 +156,13 @@ impl WorkspaceDb {
         {
             return invalid("verification plan changed during preparation");
         }
+        // A room signoff is valid for one verification generation. Keep
+        // its historical evidence but require a new verification and event.
+        tx.execute(
+            "UPDATE goal_room_runs SET verified_version=NULL WHERE trace IN
+            (SELECT trace FROM resident_writers WHERE goal_id=?1 AND revision=?2)",
+            params![goal.id, goal.revision],
+        )?;
         let batch = Batch {
             id: Uuid::new_v4(),
             plan,

@@ -183,7 +183,8 @@ impl WorkspaceDb {
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
     ) -> Result<Receipt> {
-        let (attempt, _, host) = self.claim_writer(goal, &job, None, policy, None, |_| Ok(()))?;
+        let (attempt, _, host) =
+            self.claim_writer(goal, &job, None, policy, None, None, |_| Ok(()))?;
         self.run_claimed(attempt, job.approved_input, transport, cancel, host)
             .await
     }
@@ -199,9 +200,19 @@ impl WorkspaceDb {
         transport: &'a dyn TextTransport,
         cancel: &'a CancellationToken,
     ) -> impl std::future::Future<Output = Result<RepairOutput>> + Send + 'a {
-        self.dispatch_bound_repair(goal, job, request, policy, transport, cancel, None, |_| {
-            Ok(())
-        })
+        let input = job.approved_input;
+        self.dispatch_bound_repair(
+            goal,
+            job,
+            request,
+            policy,
+            transport,
+            cancel,
+            None,
+            None,
+            input,
+            |_| Ok(()),
+        )
     }
 
     pub(crate) fn dispatch_bound_repair<'a>(
@@ -213,14 +224,24 @@ impl WorkspaceDb {
         transport: &'a dyn TextTransport,
         cancel: &'a CancellationToken,
         batch: Option<Uuid>,
+        room: Option<(&super::rooms::DispatchGrant<'_>, Uuid)>,
+        input: &'a str,
         admit: impl FnOnce(&execution::Attempt) -> Result<()>,
     ) -> impl std::future::Future<Output = Result<RepairOutput>> + Send + 'a {
-        let claim = self.claim_writer(goal, &job, Some((request, batch)), policy, None, admit);
+        let claim = self.claim_writer(
+            goal,
+            &job,
+            Some((request, batch, input)),
+            policy,
+            None,
+            room,
+            admit,
+        );
         async move {
             let (attempt, grant, host) = claim?;
             let grant = grant.ok_or_else(|| denied("missing repair grant"))?;
             let receipt = self
-                .run_claimed(attempt, job.approved_input, transport, cancel, host)
+                .run_claimed(attempt, input, transport, cancel, host)
                 .await?;
             Ok(RepairOutput {
                 db: self.clone(),
@@ -245,7 +266,7 @@ impl WorkspaceDb {
             return Err(denied("retry cancelled"));
         }
         let (attempt, _, host) =
-            self.claim_writer(goal, &job, None, policy, Some(retry), |_| Ok(()))?;
+            self.claim_writer(goal, &job, None, policy, Some(retry), None, |_| Ok(()))?;
         self.run_claimed(attempt, job.approved_input, transport, cancel, host)
             .await
     }
@@ -261,18 +282,20 @@ impl WorkspaceDb {
         retry: Option<supervision::Replacement<'_>>,
         transport: &dyn TextTransport,
         cancel: &CancellationToken,
+        room: Option<(&super::rooms::DispatchGrant<'_>, Uuid)>,
         admit: impl FnOnce(&execution::Attempt) -> Result<()>,
     ) -> Result<Receipt> {
         if cancel.is_cancelled() {
             return Err(denied("scheduled writer cancelled"));
         }
-        let (attempt, _, host) = self.claim_writer(goal, &job, None, policy, retry, |attempt| {
-            admit(attempt)?;
-            if cancel.is_cancelled() {
-                return Err(denied("scheduled writer cancelled during admission"));
-            }
-            Ok(())
-        })?;
+        let (attempt, _, host) =
+            self.claim_writer(goal, &job, None, policy, retry, room, |attempt| {
+                admit(attempt)?;
+                if cancel.is_cancelled() {
+                    return Err(denied("scheduled writer cancelled during admission"));
+                }
+                Ok(())
+            })?;
         self.run_claimed(attempt, job.approved_input, transport, cancel, host)
             .await
     }
@@ -281,9 +304,10 @@ impl WorkspaceDb {
         &self,
         goal: &GoalSnapshot,
         job: &BugJob<'_>,
-        repair: Option<(RepairRequest<'_>, Option<Uuid>)>,
+        repair: Option<(RepairRequest<'_>, Option<Uuid>, &str)>,
         policy: &Policy,
         retry: Option<supervision::Replacement<'_>>,
+        room: Option<(&super::rooms::DispatchGrant<'_>, Uuid)>,
         admit: impl FnOnce(&execution::Attempt) -> Result<()>,
     ) -> Result<(
         execution::Attempt,
@@ -300,7 +324,12 @@ impl WorkspaceDb {
             )
             .map_err(|_| denied("resident project does not match execution policy"))?;
         admit(&attempt)?;
-        let grant = if let Some((r, _)) = &repair {
+        // Keep the original approved room request for authorization. Only
+        // the typed repair payload is used for execution and its input digest.
+        let actual_input = repair
+            .as_ref()
+            .map_or(job.approved_input, |(_, _, input)| *input);
+        let grant = if let Some((r, _, _)) = &repair {
             if !goal.spec.allowed_scope.iter().any(|path| path == r.path)
                 || r.lease.identity.baseline != r.context.candidate
                 || review_head(r.checkout, &goal.spec.baseline_commit)? != r.context.candidate
@@ -350,7 +379,7 @@ impl WorkspaceDb {
                     }
                 }
             }
-            if let Some((request, batch)) = repair {
+            if let Some((request, batch, _)) = repair {
                 let previous = request.previous;
                 let live = load_snapshot(&tx, &goal.id, None)?;
                 if live != *goal {
@@ -385,7 +414,8 @@ impl WorkspaceDb {
                 params![goal.id,goal.revision,owner.id.to_string(),owner.version,owner.mission_revision,
                     owner.memory_revision,attempt.trace_id()])?;
             }
-            supervision::register(&tx, goal, attempt.trace_id(), job.approved_input)?;
+            supervision::register(&tx, goal, attempt.trace_id(), actual_input)?;
+            super::rooms::claim(&tx, room, goal, job, attempt.trace_id())?;
             tx.commit()?;
         }
         Ok((attempt, grant, host))
@@ -534,6 +564,7 @@ impl WorkspaceDb {
         if checks.is_empty() || checks.len() != live.spec.criteria.len() {
             return Err(denied("complete independent checks required"));
         }
+        let mut verified_checks = Vec::new();
         let fresh = live
             .checks
             .get(offset..)
@@ -547,6 +578,7 @@ impl WorkspaceDb {
             {
                 return Err(denied("missing or inconsistent independent verification"));
             }
+            verified_checks.push(parsed);
         }
         if review_head(checkout, &live.spec.baseline_commit)? != candidate {
             return Err(denied("verification checkout changed after pin"));
@@ -571,6 +603,7 @@ impl WorkspaceDb {
             return Err(stale_goal());
         }
         super::super::verification::reconcile::require_review(&tx, &live, trace, &candidate)?;
+        super::rooms::verified(&tx, trace, live.version, &candidate, &verified_checks)?;
         tx.commit()?;
         Ok(())
     }

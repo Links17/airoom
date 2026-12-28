@@ -7,6 +7,7 @@ pub mod repair;
 pub mod repair_store;
 pub mod reports;
 pub mod residents;
+pub mod startup;
 pub mod supervision;
 pub mod worktrees;
 

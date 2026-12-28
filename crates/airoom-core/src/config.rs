@@ -178,13 +178,18 @@ impl ConfigStore {
         Ok(())
     }
 
-    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
+    // Startup recovery must not rewrite registry metadata just to enumerate it.
+    pub(crate) fn registered_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
         let path = self.registry_path();
-        if !path.exists() {
+        if !path.try_exists()? {
             return Ok(Vec::new());
         }
         let raw = fs::read_to_string(path)?;
-        let mut list: Vec<WorkspaceInfo> = serde_json::from_str(&raw)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
+        let mut list = self.registered_workspaces()?;
         let mut changed = false;
         let snapshot = list.clone();
         for (idx, item) in list.iter_mut().enumerate() {

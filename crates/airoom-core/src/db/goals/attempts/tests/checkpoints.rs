@@ -86,6 +86,7 @@ fn checkpoint_failure_is_idempotent_and_restorable() {
     drop(db);
     let db = reopen(&dir);
     let pending = db.pending_workspace_checkpoints().unwrap();
+    assert_eq!(db.recovery_inventory().unwrap().checkpoints, pending);
     assert_eq!(pending.len(), 1);
     assert!(!pending[0].check_source);
     assert_eq!(pending[0].restore.as_ref().unwrap().output, "fresh");

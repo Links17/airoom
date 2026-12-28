@@ -267,6 +267,10 @@ impl WorkspaceDb {
     /// A room-independent restart inventory, including old unresolved claims.
     pub fn pending_dispatches(&self) -> Result<Vec<Dispatch>> {
         let conn = self.goals_mutex()?;
+        Self::pending_dispatches_in(&conn)
+    }
+
+    pub(in crate::db::goals) fn pending_dispatches_in(conn: &Connection) -> Result<Vec<Dispatch>> {
         let mut stmt = conn.prepare(
             "SELECT id,trace,state_json FROM goal_dispatches
              WHERE json_extract(state_json,'$.decision') IS NULL

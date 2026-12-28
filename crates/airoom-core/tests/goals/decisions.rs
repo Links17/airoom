@@ -189,3 +189,105 @@ fn tickets_are_bound_to_goal_revision_and_authority() {
         assert!(t.answer.is_none());
     }
 }
+
+#[test]
+fn expired_reply_cannot_answer_a_renewed_generation_even_after_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("workspace.db");
+    let db = open_db(&path);
+    let goal = db.create_goal(spec(&["choose"])).unwrap();
+    let k = key(0, "layout", "panel", "low", "owner", "compact", Kind::Ux);
+    let first_deadline = chrono::Utc::now().timestamp_millis() + 60_000;
+    assert!(db.request_decision_until(&goal, k.clone(), 0).is_err());
+    assert!(db.recovery_inventory().unwrap().interactions.is_empty());
+    let first = db
+        .request_decision_until(&goal, k.clone(), first_deadline)
+        .unwrap();
+    assert_eq!(
+        db.request_decision_until(&goal, k.clone(), first_deadline)
+            .unwrap(),
+        first
+    );
+    assert!(db
+        .request_decision_until(&goal, k.clone(), first_deadline + 1)
+        .is_err());
+    let pending = db.recovery_inventory().unwrap().interactions.pop().unwrap();
+    assert!(!pending.expired(first_deadline - 1));
+    assert!(pending.expired(first_deadline));
+    drop(db);
+
+    // Advance persisted expiry without sleeping or changing the system clock.
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE goal_decision_deadlines SET expires_ms=1", [])
+        .unwrap();
+    let db = open_db(&path);
+    let answer = Answer::Choice("left".into());
+    assert!(db
+        .answer_decision(&goal, &k, &first, answer.clone())
+        .is_err());
+    assert_eq!(db.request_decision(&goal, k.clone()).unwrap(), first);
+    let renewed = db
+        .request_decision_until(&goal, k.clone(), first_deadline + 2)
+        .unwrap();
+    assert_eq!(renewed.generation, first.generation + 1);
+    assert!(db
+        .answer_decision(&goal, &k, &first, answer.clone())
+        .is_err());
+    let accepted = db
+        .answer_decision(&goal, &k, &renewed, answer.clone())
+        .unwrap();
+    assert!(db.recovery_inventory().unwrap().interactions.is_empty());
+    drop(db);
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE goal_decision_deadlines SET expires_ms=1", [])
+        .unwrap();
+    let db = open_db(&path);
+    assert_eq!(
+        db.answer_decision(&goal, &k, &renewed, answer).unwrap(),
+        accepted
+    );
+    assert_eq!(
+        db.request_decision_until(&goal, k, first_deadline + 3)
+            .unwrap(),
+        accepted
+    );
+}
+
+#[test]
+fn policy_change_observed_at_reply_retires_only_the_matching_generation() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("workspace.db");
+    let db = open_db(&path);
+    let g = db.create_goal(spec(&["layout"])).unwrap();
+    let k = key(
+        0,
+        "position",
+        "toolbar",
+        "low",
+        "owner",
+        "desktop",
+        Kind::Ux,
+    );
+    let first = db.request_decision(&g, k.clone()).unwrap();
+    let mut changed = k.clone();
+    changed.constraints = "mobile".into();
+    assert!(db
+        .answer_decision(&g, &changed, &first, Answer::Declined)
+        .is_err());
+    drop(db);
+    let db = open_db(&path);
+    assert!(db
+        .answer_decision(&g, &k, &first, Answer::Declined)
+        .is_err());
+    let fresh = db.request_decision(&g, k.clone()).unwrap();
+    assert!(fresh.generation > first.generation);
+    let accepted = db
+        .answer_decision(&g, &k, &fresh, Answer::Declined)
+        .unwrap();
+    assert!(db
+        .answer_decision(&g, &changed, &first, Answer::Declined)
+        .is_err());
+    assert_eq!(db.request_decision(&g, k).unwrap(), accepted);
+}

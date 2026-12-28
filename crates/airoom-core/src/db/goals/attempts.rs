@@ -107,10 +107,12 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 pub(super) fn insert_attempt(
+    owner: &super::authority::Owner,
     tx: &rusqlite::Transaction<'_>,
     goal: &GoalSnapshot,
     attempt: &Attempt,
 ) -> Result<()> {
+    owner.check(tx, &goal.id)?;
     if attempt.goal_revision() != Some((goal.id.as_str(), goal.revision)) {
         return Err(stale_goal());
     }
@@ -160,12 +162,17 @@ pub(super) fn insert_attempt(
 }
 
 impl WorkspaceDb {
-    pub(crate) fn start_goal_attempt(&self, goal: &GoalSnapshot, attempt: &Attempt) -> Result<()> {
+    pub(crate) fn start_goal_attempt(
+        &self,
+        goal: &GoalSnapshot,
+        attempt: &Attempt,
+    ) -> Result<std::sync::Arc<super::authority::Owner>> {
+        let owner = self.execution_owner()?;
         let mut conn = self.goals_mutex()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert_attempt(&tx, goal, attempt)?;
+        insert_attempt(&owner, &tx, goal, attempt)?;
         tx.commit()?;
-        Ok(())
+        Ok(owner)
     }
 
     /// Persist even a late result as history. A false return means the

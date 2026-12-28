@@ -25,6 +25,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
+pub mod goal_client;
+mod goal_commands;
 pub mod goal_startup;
 
 pub struct WorkspaceRuntime {
@@ -961,6 +963,18 @@ impl AppRuntime {
             }
         }
         Ok(updates)
+    }
+
+    /// This read never loads the workspace orchestrator or migrates a database.
+    pub fn goal_progress(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<crate::db::goals::progress::Progress>> {
+        let info = self.config_store.registered_workspaces()?
+            .into_iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| AiRoomError::NotFound(format!("Workspace {workspace_id}")))?;
+        crate::db::goals::progress::read(&ConfigStore::workspace_db_path(&info.path))
     }
 
     pub fn bmad_tasks(&self, workspace_id: &str, room_id: &str) -> Result<Vec<crate::bmad::Task>> {

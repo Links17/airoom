@@ -1002,3 +1002,121 @@ async fn host_restart_discovers_unfinished_work_without_a_room_or_provider_call(
     assert_eq!(db.recovery_inventory().unwrap().notices.len(), 2);
     assert_eq!(start.notices.len(), 1);
 }
+
+#[tokio::test]
+async fn reconnect_replays_current_dispatch_without_launching_another_worker() {
+    let (dir, db, goal) = fixture();
+    let one = owner(&db);
+    let worker = SlowWriter(tokio::sync::Notify::new());
+    let cancel = CancellationToken::new();
+    let route = policy(1);
+    let start = db.goal_frame(None).unwrap();
+    let mut running = Box::pin(db.dispatch_bug(&goal, job(&one), &route, &worker, &cancel));
+    assert!(futures::poll!(&mut running).is_pending());
+    let frame = reopen(&dir).goal_frame(Some(&start.cursor)).unwrap();
+    assert!(!frame.reset);
+    assert_eq!(frame.goals.len(), 1);
+    let active = frame.goals[0].dispatch.as_ref().unwrap();
+    assert_eq!(active.goal, goal.id);
+    assert!(active.terminal_ms.is_none());
+    db.record_worker_evidence(&active.trace, &"c".repeat(64))
+        .unwrap();
+    worker.0.notify_one();
+    let receipt = running.await.unwrap();
+    assert_eq!(receipt.attempt().trace_id(), active.trace);
+    accept(&db, &active.trace);
+    let latest = reopen(&dir).goal_frame(Some(&frame.cursor)).unwrap();
+    assert!(!latest.reset && !latest.events.is_empty());
+    assert_eq!(latest.goals.len(), 1);
+    let done = latest.goals[0].dispatch.as_ref().unwrap();
+    assert_eq!(done.id, active.id);
+    assert_eq!(done.decision, Some(Decision::Accepted));
+    assert!(db.pending_dispatches().unwrap().is_empty());
+    assert_eq!(latest.goals, db.goal_frame(None).unwrap().goals);
+}
+
+#[tokio::test]
+async fn headless_host_survives_ui_detach_and_fences_all_launch_paths() {
+    use crate::config::ConfigStore;
+    use crate::db::goals::authority::{HostKind, Status};
+    use crate::runtime::AppRuntime;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::with_global_dir(dir.path().join("global")).unwrap();
+    let path = dir.path().join("workspace");
+    std::fs::create_dir_all(&path).unwrap();
+    let info = store.register_or_open_workspace(&path).unwrap();
+    let db = WorkspaceDb::open(
+        &ConfigStore::workspace_db_path(&info.path),
+        &GlobalConfig::default().agent_templates,
+        4,
+        "en",
+    )
+    .unwrap();
+    let (_fixture_dir, _fixture_db, example) = fixture();
+    let goal = db.create_goal(example.spec).unwrap();
+    let sibling = db.create_goal(goal.spec.clone()).unwrap();
+    let binding = owner(&db);
+    let server = AppRuntime::with_config_store(store.clone()).unwrap();
+    let host = server
+        .acquire_goal_host(&info.id, HostKind::Headless)
+        .unwrap();
+    let worker = SlowWriter(tokio::sync::Notify::new());
+    let cancel = CancellationToken::new();
+    let route = policy(1);
+    let mut pending = Box::pin(host.dispatch_bug(&goal, job(&binding), &route, &worker, &cancel));
+    assert!(futures::poll!(&mut pending).is_pending());
+    let disconnected = server.goal_frame(&info.id, None).unwrap().cursor;
+    let stamp = match host.goal_authority().unwrap() {
+        Status::Active(s) => s,
+        _ => panic!("missing host"),
+    };
+    assert_eq!(stamp.kind, HostKind::Headless);
+    let local = Local::new(false);
+    for _ in 0..2 {
+        let ui = AppRuntime::with_config_store(store.clone()).unwrap();
+        assert_eq!(
+            ui.goal_frame(&info.id, None).unwrap().authority,
+            Status::Active(stamp)
+        );
+        assert!(ui.acquire_goal_host(&info.id, HostKind::Embedded).is_err());
+        assert!(ui.reconcile_goal_host(&info.id, stamp).is_err());
+        drop(ui);
+        assert!(futures::poll!(&mut pending).is_pending());
+    }
+    assert!(db
+        .dispatch_bug(&sibling, job(&binding), &route, &local, &cancel)
+        .await
+        .is_err());
+    assert!(
+        execution::run_recorded(&db, &sibling, &local, attempt(&sibling, 1), "test", &cancel)
+            .await
+            .is_err()
+    );
+    let raw = execution::run(&local, attempt(&sibling, 1), "test", &cancel).await;
+    assert_eq!(raw.text(), Err(Failure::Unauthorized));
+    assert_eq!(local.calls.load(Ordering::SeqCst), 0);
+    assert!(db.goal_attempts(&sibling.id, 1).unwrap().is_empty());
+    let parallel = host.clone();
+    let second = parallel
+        .dispatch_bug(&sibling, job(&binding), &route, &local, &cancel)
+        .await
+        .unwrap();
+    accept(&parallel, second.attempt().trace_id());
+    worker.0.notify_one();
+    let receipt = pending.await.unwrap();
+    accept(&host, receipt.attempt().trace_id());
+    crate::web::assert_transport_replay(server, &info.id, disconnected).await;
+    let server = AppRuntime::with_config_store(store).unwrap();
+    assert_eq!(host.goal_attempts(&sibling.id, 1).unwrap().len(), 1);
+    assert_eq!(host.goal_attempts(&goal.id, 1).unwrap().len(), 1);
+    drop(host);
+    assert_eq!(db.goal_authority().unwrap(), Status::Active(stamp));
+    drop(parallel);
+    assert_eq!(db.goal_authority().unwrap(), Status::Available);
+    let embedded = server
+        .acquire_goal_host(&info.id, HostKind::Embedded)
+        .unwrap();
+    assert!(
+        matches!(embedded.goal_authority().unwrap(),Status::Active(s) if s.generation>stamp.generation)
+    );
+}

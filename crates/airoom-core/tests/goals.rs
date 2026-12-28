@@ -527,3 +527,8 @@ mod residents;
 
 #[path = "goals/startup.rs"]
 mod startup;
+
+#[path = "goals/commands.rs"]
+mod commands;
+#[path = "goals/authority.rs"]
+mod authority;

@@ -1,0 +1,93 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Read-only goal progress</title>
+<div id="root"></div>
+<output>Running…</output>
+<script type="module">
+  import { createElement } from 'react';
+  import { flushSync } from 'react-dom';
+  import { createRoot } from 'react-dom/client';
+  import { WorkspaceRail } from '../src/components/WorkspaceRail';
+  import '../src/index.css';
+
+  const root = createRoot(document.getElementById('root'));
+  const output = document.querySelector('output');
+  const requests = [];
+  const syncReads = [];
+  const pending = [];
+  const sha = 'a'.repeat(40);
+  const check = { candidate_sha: sha, environment: 'test', verifier_version: '1', digest: 'b'.repeat(64), artifact_ref: 'artifact://test' };
+  const mobile = {
+    goal_id: 'mobile', title: 'Mobile', candidate_sha: sha, candidate_confirmed: false,
+    all_verified: false, last_artifact: null, last_artifact_ref: null,
+    next_action: { kind: 'run', criteria: [1] },
+    checks: [
+      { index: 0, name: 'Static', status: 'passed', evidence: { ...check, criterion: 0, outcome: 'Passed' } },
+      { index: 1, name: 'Runtime', status: 'not_run', evidence: { ...check, criterion: 1, outcome: 'NotRun', reason: 'Missing SDK' } },
+    ],
+  };
+
+  function assert(value, message) {
+    if (!value) throw new Error(message);
+  }
+  async function waitFor(predicate) {
+    for (let i = 0; i < 100; ++i) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw new Error('Timeout waiting for ' + predicate);
+  }
+  const button = label => document.querySelector('button[aria-label="' + label + '"]');
+  const text = () => document.querySelector('dialog')?.innerText || '';
+  const original = window.fetch;
+  window.fetch = (url, options) => {
+    if (url.endsWith('/goal_sync')) {
+      const body = JSON.parse(options.body);
+      assert(body.op === 'read' && !body.command, 'opening progress must never issue a command');
+      assert(url === '/api/workspaces/one%20two/goal_sync', 'wrong workspace');
+      syncReads.push(body);
+      return Promise.resolve(new Response(JSON.stringify({
+        reset: true, cursor: {stream:'fixture',seq:1}, authority:'unconfirmed',
+        now_ms: 100, can_control:true, events: [],
+        goals: [{ id:'mobile', prompts: [{id:'q',question:'Compact layout?',expires_ms:null}] }],
+      })));
+    }
+    requests.push([url, options?.method || 'GET']);
+    return new Promise(resolve => pending.push(data => resolve(new Response(JSON.stringify(data)))));
+  };
+  try {
+    for (const zh of [false, true]) {
+      const title = zh ? '目标进度' : 'Goal progress';
+      const before = requests.length;
+      flushSync(() => root.render(createElement(WorkspaceRail, {
+        workspaces: [{ id: 'one two', name: 'Test', path: 'fixture' }],
+        activeWorkspaceId: 'one two', unreadByWorkspace: {}, lang: zh ? 'zh-CN' : 'en',
+      })));
+      assert(requests.length === before, 'loading the rail initiated a request');
+      button(title).click();
+      await waitFor(() => pending.length && text().includes(zh ? '正在加载' : 'Loading'));
+      pending.shift()([]);
+      await waitFor(() => text().includes(zh ? '暂无目标' : 'No goals'));
+      button(zh ? '刷新' : 'Refresh').click();
+      await waitFor(() => pending.length);
+      pending.shift()([mobile]);
+      await waitFor(() => text().includes('Missing SDK') && text().includes('Compact layout?'));
+      assert(text().includes(zh ? '执行主机状态未确认' : 'Execution host unconfirmed'), 'lost host label');
+      for (const label of [zh ? '已通过' : 'Passed', zh ? '未运行' : 'Not run', '#2']) {
+        assert(text().includes(label), 'missing ' + label);
+      }
+      assert(!text().includes(zh ? '全部验证通过' : 'All verified'), 'incorrect success');
+      button(zh ? '关闭' : 'Close').click();
+      await waitFor(() => !document.querySelector('dialog'));
+      assert(requests.length === before + 2, 'unexpected write or duplicate read');
+    }
+    assert(requests.every(([url, method]) => method === 'GET' && url === '/api/workspaces/one%20two/goal_progress'), 'unexpected call');
+    assert(syncReads.length >= 2 && syncReads[0].after === null, 'missing initial sync');
+    output.textContent = 'PASS';
+  } catch (error) {
+    output.textContent = String(error);
+    throw error;
+  } finally {
+    window.fetch = original;
+  }
+</script>

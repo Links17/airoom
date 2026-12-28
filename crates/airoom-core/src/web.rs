@@ -1,3 +1,6 @@
+mod goal_transport;
+#[cfg(test)]
+pub(crate) use goal_transport::tests::assert_transport_replay;
 use crate::error::{AiRoomError, Result};
 use crate::models::{
     CreateRoomInput, FeishuConfig, GlobalConfig, RemoteServerStatus, Room, SendImageInput,
@@ -487,6 +490,14 @@ async fn handle_connection(
         return write_json(&mut stream, 401, &json!({ "error": "Unauthorized" })).await;
     }
 
+    if req.method == "POST" {
+        if let Some(ws) = raw_path.strip_prefix("/api/workspaces/").and_then(|p| p.strip_suffix("/goal_sync")) {
+            let id = percent_decode(ws);
+            let (status, value) = goal_transport::dispatch(runtime, id, token.is_none(), &req.body).await;
+            return write_json(&mut stream, status, &value).await;
+        }
+    }
+
     if req.method == "GET" && raw_path == "/api/events" {
         return stream_sse_events(stream, runtime, cancel).await;
     }
@@ -738,6 +749,11 @@ async fn dispatch_api(
             let cfg: GlobalConfig = parse_json_body(body)?;
             runtime.save_global_config(cfg)?;
             Ok((200, json!({ "ok": true })))
+        }
+        ("GET", [a, b, ws_id, d])
+            if a == "api" && b == "workspaces" && d == "goal_progress" =>
+        {
+            Ok((200, serde_json::to_value(runtime.goal_progress(ws_id)?)?))
         }
         ("GET", [a, b, ws_id, d, room_id, f])
             if a == "api" && b == "workspaces" && d == "rooms" && f == "bmad" =>
@@ -1380,3 +1396,7 @@ async fn write_response(
     stream.flush().await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "web_goal_progress_test.rs"]
+mod goal_progress_test;

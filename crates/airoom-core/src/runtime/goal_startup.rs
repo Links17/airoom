@@ -60,6 +60,15 @@ impl Startup {
 }
 
 fn inspect(info: &WorkspaceInfo) -> Result<Option<Inventory>, StartupIssue> {
+    match database_path(info)? {
+        Some(path) => Inventory::read(&path).map_err(|_| StartupIssue::Database),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn database_path(
+    info: &WorkspaceInfo,
+) -> Result<Option<std::path::PathBuf>, StartupIssue> {
     use StartupIssue::{Database, Identity};
     let root = Path::new(&info.path);
     if info.id.trim().is_empty()
@@ -82,7 +91,7 @@ fn inspect(info: &WorkspaceInfo) -> Result<Option<Inventory>, StartupIssue> {
     }
     let path = ConfigStore::workspace_db_path(&info.path);
     match path.symlink_metadata() {
-        Ok(meta) if meta.is_file() => Inventory::read(&path).map_err(|_| Database),
+        Ok(meta) if meta.is_file() => Ok(Some(path)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         _ => Err(Database),
     }

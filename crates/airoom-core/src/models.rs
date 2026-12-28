@@ -1185,6 +1185,9 @@ pub struct WorkspaceSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeEvent {
+    GoalsChanged {
+        workspace_id: String,
+    },
     WorkspaceOpened {
         workspace: WorkspaceInfo,
     },

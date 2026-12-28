@@ -82,3 +82,35 @@ Use a durable provider database for Git leases and artifacts. Keep it private an
 3. Call `restore_workspace_checkpoint` only with a fresh output and a confirmed base. The provider reserves one destination. A retry checks the exact same lease and working files. It never overwrites the source. If the host stopped before recording the allocated checkout identity, inspect the reservation and retained files. An uncertain application with different bytes stays blocked. A successful restore requires a new independent review before export.
 
 A Git checkpoint covers the binary diff from the base, including trackable new files. It excludes ignored files, index staging state, process memory and approvals. The host still owns retention, process supervision and notification delivery. The startup scan never restores files automatically.
+
+## Shared Goals commands and reconnects
+
+A trusted host can call `AppRuntime::goal_frame(workspace_id, None)` to read an already initialized workspace without starting a room or a worker. Each state includes the current goal, supervision settings, context for this revision and the latest stored dispatch if present. A dispatch record alone cannot prove a worker is alive.
+
+- Supply the current goal and control versions and a fresh UUID to `apply_goal_command`. A successful command, its events and its receipt commit together. On an uncertain response retry with the same UUID and payload. On a stale version refresh first. A changed request needs a new UUID.
+- Appending context adds a note of up to 16 KiB and keeps the current evidence and scope. Revising creates a new revision with fresh criteria and preserves supervision deadlines. Pause and resume change supervision only. Cancel is terminal for the revision. These operations do not prove an active process has stopped.
+- Keep the last **applied frame** cursor. A wakeup or a command receipt can skip unrelated updates. Fetch the next frame using that saved cursor, apply each changed goal once, then advance the cursor. Serialize reads or discard a response if its starting cursor has since changed. Events invalidate cached state and must never trigger execution.
+- The latest 256 events are retained. Replace the entire cache on a reset, including a foreign stream, a cursor ahead of the host or missing history. Receipt replay remains available after event retention expires.
+
+These local APIs require the normal workspace migrations to have run. Remote mutation permissions and execution host ownership must be established separately before exposing them to clients.
+
+## Execution authority on a local workspace
+
+A trusted embedded or headless scheduler calls `AppRuntime::acquire_goal_host` once and keeps the returned handle while serving the workspace. Clone that handle for concurrent work on independent goals. An ordinary database handle can acquire a temporary embedded lease for a recorded launch only if the workspace has no owner. Goal-bound attempts must use recorded execution or resident dispatch. A client reads frames and sends authorized commands without receiving the host handle.
+
+Each frame samples `authority`, even when the cursor is unchanged. Refresh that field on reconnect and while idle. A UI can disconnect without releasing the headless scheduler's handle. The last host handle releases its generation on clean shutdown.
+
+SQLite serializes claims. A separate local file lock tracks the owning process. Process loss leaves the exact generation and instance unconfirmed. Never steal ownership on a timeout. An operator or trusted recovery task may call `reconcile_goal_host` with the matching stamp after the lock becomes available. A missing or unreadable lock file must be investigated. Do not delete lock files to force takeover. Reconciliation preserves pending attempts and blocks new launches for their goals until completion or a verified replacement. Unrelated goals remain eligible.
+
+This protocol assumes cooperating hosts with access to the same SQLite database and local filesystem locks. SSH clients must use the server's runtime. A lock proves ownership only. It cannot establish worker health or the outcome of an external action.
+
+## Desktop, browser and SSH synchronization
+
+The main desktop window invokes `goal_sync` with a workspace ID and request. Browser and SSH clients send the same request as JSON to `POST /api/workspaces/{id}/goal_sync`. The SSH window uses the existing account-private socket on the remote host. It must never invoke the local desktop command.
+
+- `{"op":"read","after":null}` requests the current state. Supply the last applied cursor for a delta. The wire projection includes goal and control versions, revision, supervision stage, host status and ordered invalidations. Host handles, worker identities and traces stay on the host.
+- `{"op":"submit","command":{...}}` applies one versioned command. Each accepted mutation returns a receipt. The API supports context, scope and lifecycle commands. It cannot acquire or reconcile an execution host, answer a tool prompt or launch a worker.
+- The local main window and account-private SSH service can submit commands. Browser calls require the server's bearer or token authentication. The new browser endpoint defaults to observation only. A host operator may set `AIROOM_GOAL_CONTROL_WORKSPACES` to a comma-separated list of exact workspace IDs before starting the server. This grants all holders of that server token command access for those workspaces. No wildcard is recognized. Only controllers receive full specifications, context notes and pending questions through this endpoint.
+- The progress view stays read-only. It listens for `goals_changed` wakeups and refreshes on reconnect. A five-second poll while open also catches writes by other processes, a lost host and expired decisions. Read attempts time out after 15 seconds. No transport retries a mutation automatically. Each question has a stable ID per goal, revision, criterion, question and decision generation.
+
+For a local contract check run the core suites, `cargo test -p airoom-server --test ssh` on Unix and `node --test tests/*.test.mjs` in `ui`. With the UI development server, open `tests/goalProgress.html` and `tests/goalTransports.html?mode=desktop`, then repeat the transport page with `mode=web` and `mode=ssh`. Each fixture should show PASS. The browser fixtures substitute IPC and HTTP at the client boundary. The server tests use temporary workspaces and a private Unix socket.

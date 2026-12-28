@@ -89,3 +89,54 @@ fn private_service_reuses_one_runtime_and_recovers_after_an_unclean_exit() {
         opened["workspace"]["id"]
     );
 }
+
+#[test]
+fn goal_receipt_and_replay_survive_ssh_service_restart() {
+    use airoom_core::config::ConfigStore;
+    use airoom_core::db::{goals::GoalSpec, WorkspaceDb};
+    use airoom_core::models::GlobalConfig;
+
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join(".airoom/ssh/server.sock");
+    let project = home.path().join("goal fixture");
+    std::fs::create_dir(&project).unwrap();
+    let first = start(home.path());
+    wait_until(|| UnixStream::connect(&socket).is_ok());
+    let opened = request(&socket, "workspaces/open", Some(json!({"path": project})));
+    let workspace = &opened["workspace"];
+    let id = workspace["id"].as_str().unwrap();
+    let path = ConfigStore::workspace_db_path(workspace["path"].as_str().unwrap());
+    let db = WorkspaceDb::open(&path, &GlobalConfig::default().agent_templates, 4, "en").unwrap();
+    let goal = db
+        .create_goal(GoalSpec {
+            title: "private socket".into(),
+            baseline_commit: "a".repeat(40),
+            allowed_scope: vec!["src".into()],
+            delivery_boundary: "local".into(),
+            criteria: vec!["compile".into()],
+        })
+        .unwrap();
+    let endpoint = format!("workspaces/{id}/goal_sync");
+    let initial = request(&socket, &endpoint, Some(json!({"op":"read"})));
+    assert_eq!(initial["can_control"], true);
+    let command = json!({"op":"submit","command":{
+        "id":"fc22c180-76b6-42e4-bc18-90f75921d9f7", "goal":goal.id,
+        "expected_version":1,"expected_control":0,
+        "change":{"kind":"append_context","text":"record only once"}
+    }});
+    let receipt = request(&socket, &endpoint, Some(command.clone()));
+    drop(first);
+    let _restart = start(home.path());
+    wait_until(|| UnixStream::connect(&socket).is_ok());
+    assert_eq!(request(&socket, &endpoint, Some(command)), receipt);
+    let after = request(
+        &socket,
+        &endpoint,
+        Some(json!({"op":"read","after":initial["cursor"]})),
+    );
+    assert_eq!(after["cursor"], receipt["cursor"]);
+    assert_eq!(after["reset"], false);
+    assert_eq!(after["events"].as_array().unwrap().len(), 1);
+    assert_eq!(after["goals"][0]["context"], json!(["record only once"]));
+    assert!(db.goal_attempts(&goal.id, 1).unwrap().is_empty());
+}

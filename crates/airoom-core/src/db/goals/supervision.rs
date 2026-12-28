@@ -9,6 +9,7 @@ pub use intervention::{Action, Observation, Replacement, RunKey, Watch};
 use policy::advise;
 const MAX_RETRIES: u8 = 2;
 mod store;
+pub(super) use store::load as dispatch_in;
 #[cfg(test)]
 mod tests;
 
@@ -244,7 +245,19 @@ impl WorkspaceDb {
         if super::current_version(&tx, &goal.id)? != (goal.version, goal.revision) {
             return Err(super::stale_goal());
         }
-        let old = settings(&tx, &goal.id, goal.revision)?;
+        let next = Self::configure_in(&tx, goal, expected, control, limits)?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub(super) fn configure_in(
+        tx: &Transaction<'_>,
+        goal: &GoalSnapshot,
+        expected: i64,
+        control: Control,
+        limits: Limits,
+    ) -> Result<Settings> {
+        let old = settings(tx, &goal.id, goal.revision)?;
         if old.version != expected || old.control == Control::Cancelled {
             return Err(invalid("stale or cancelled supervision"));
         }
@@ -260,7 +273,6 @@ impl WorkspaceDb {
             ON CONFLICT(goal_id,revision) DO UPDATE SET settings=excluded.settings",
             params![goal.id, goal.revision, serde_json::to_string(&next)?],
         )?;
-        tx.commit()?;
         Ok(next)
     }
 

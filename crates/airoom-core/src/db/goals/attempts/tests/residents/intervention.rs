@@ -61,6 +61,35 @@ async fn intervention_stops_only_the_exact_future_and_needs_exit_and_rejection()
     assert!(futures::poll!(&mut f).is_pending());
     let current = other.watch_dispatch(&trace).unwrap();
     let late = current.next_ms.unwrap() + 1;
+    let journal = rusqlite::Connection::open(dir.path().join("goal.db")).unwrap();
+    journal.execute_batch("CREATE TRIGGER skip_stop BEFORE INSERT ON goal_interventions BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let ignored = other.intervene(&current, observation, &proof, late);
+    assert!(
+        futures::poll!(&mut f).is_pending(),
+        "worker stopped before the intervention was recorded"
+    );
+    assert!(ignored.is_err());
+    assert_eq!(other.watch_dispatch(&trace).unwrap(), current);
+    journal.execute_batch("DROP TRIGGER skip_stop").unwrap();
+
+    // The row can also be inserted successfully and fail at commit.
+    other.goals_mutex().unwrap().execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TEMP TABLE valid_claim(id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE deferred_check(id INTEGER REFERENCES valid_claim(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TEMP TRIGGER fail_commit AFTER INSERT ON main.goal_interventions
+         BEGIN INSERT INTO deferred_check VALUES(1); END;"
+    ).unwrap();
+    assert!(other
+        .intervene(&current, observation, &proof, late)
+        .is_err());
+    assert!(futures::poll!(&mut f).is_pending());
+    assert_eq!(other.watch_dispatch(&trace).unwrap(), current);
+    other
+        .goals_mutex()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_commit")
+        .unwrap();
     assert_eq!(
         other
             .intervene(&current, observation, &proof, late)
@@ -261,6 +290,18 @@ async fn owner_reminders_have_separate_persistent_budgets_and_never_restart_work
             assert_eq!(watch.issued, n);
             let until = watch.next_ms.unwrap();
             let digest = format!("{:064x}", phase * 3 + n as usize + 1);
+            if n == 0 {
+                let journal = rusqlite::Connection::open(dir.path().join("goal.db")).unwrap();
+                journal.execute_batch("CREATE TRIGGER skip_reminder BEFORE INSERT ON goal_interventions BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+                assert!(
+                    other
+                        .intervene(&watch, WorkerState::Unknown, &digest, until + 1)
+                        .is_err(),
+                    "claimed an unrecorded reminder"
+                );
+                assert_eq!(other.watch_dispatch(trace).unwrap(), watch);
+                journal.execute_batch("DROP TRIGGER skip_reminder").unwrap();
+            }
             assert_eq!(
                 other
                     .intervene(&watch, WorkerState::Unknown, &digest, until)

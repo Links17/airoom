@@ -328,18 +328,28 @@ impl WorkspaceDb {
             return Err(invalid("inspection evidence required"));
         }
         let stage = stage_key(watch.dispatch.inspect(now_ms).stage);
-        tx.execute(
+        let claimed = tx.execute(
             "INSERT INTO goal_interventions(trace,stage,ordinal,issued_ms,next_ms,action_json,proof)
              VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![trace,stage,watch.issued+1,now_ms,now_ms.saturating_add(budget),
                     serde_json::to_string(&action)?,proof.to_ascii_lowercase()],
         )?;
+        // A trigger may ignore the write without returning a SQL error.
+        // Never cancel a worker or issue a reminder without the durable claim.
+        if claimed != 1 {
+            return Err(invalid("intervention was not recorded"));
+        }
+        // Resolve the exact local token while the claim can still roll
+        // back. A stop request alone never proves that a worker exited.
+        let token = if action == Action::RequestStop {
+            local(watch.key)?
+        } else {
+            None
+        };
         tx.commit()?;
         drop(conn);
-        if action == Action::RequestStop {
-            if let Some(token) = local(watch.key)? {
-                token.cancel()
-            }
+        if let Some(token) = token {
+            token.cancel();
         }
         Ok(action)
     }

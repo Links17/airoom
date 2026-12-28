@@ -304,3 +304,131 @@ impl Watch {
         }
     }
 }
+
+/// A host must revalidate the snapshot with `intervene` before acting.
+/// This value does not authorize a replacement, delivery or cancellation.
+#[derive(Debug)]
+pub struct DueIntervention {
+    pub watch: Watch,
+    pub observation: Observation,
+    pub status: Supervision,
+}
+
+#[derive(Debug, Default)]
+pub struct SupervisionPlan {
+    /// Earliest future UTC deadline across this resident's active attempts.
+    pub next_ms: Option<i64>,
+    pub due: Vec<DueIntervention>,
+    /// A failed local inspection must not hide another worker's result.
+    pub failures: Vec<(Uuid, AiRoomError)>,
+}
+
+impl SupervisionPlan {
+    fn arm(&mut self, at: Option<i64>) {
+        self.next_ms = self.next_ms.into_iter().chain(at).min();
+    }
+
+    /// Subscribe before planning. Return true to rescan after a timer or a
+    /// coalesced state change. Cancellation or closing the host channel stops
+    /// this loop. An unresolved inspection needs new evidence, not a busy poll.
+    pub async fn wait_for_change(
+        &self,
+        changes: &mut tokio::sync::watch::Receiver<()>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        let timer = async {
+            match self.next_ms {
+                Some(at) => {
+                    let ms = at
+                        .saturating_sub(chrono::Utc::now().timestamp_millis())
+                        .max(0);
+                    tokio::time::sleep(std::time::Duration::from_millis(ms as u64)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            changed = changes.changed() => changed.is_ok(),
+            _ = timer => true,
+        }
+    }
+}
+
+impl Scheduler<'_> {
+    /// Perform a read-only pass for a single resident on the live host.
+    /// Supply a local observation and an optional trusted external wait.
+    /// Never call the observer during a database transaction or for a result
+    /// already recorded in the ledger.
+    pub fn supervision_plan(
+        &self,
+        workspace: &str,
+        host: &WorkspaceDb,
+        resident: Uuid,
+        now: i64,
+        mut inspect: impl FnMut(&Watch) -> Result<(Observation, Option<i64>)>,
+    ) -> Result<SupervisionPlan> {
+        let stamp = check_host(self.runtime, workspace, host)?;
+        let mut watches = host.current_worker_watches()?;
+        let mut observations = BTreeMap::new();
+        for watch in &watches {
+            if watch.dispatch.owner == resident
+                && watch
+                    .wake_status(now, Observation::Unknown, None)
+                    .recommendation
+                    == Action::Inspect
+            {
+                observations.insert(watch.dispatch.id, (watch.clone(), inspect(watch)));
+            }
+        }
+        // Inspection can overlap progress, a new result, pause or handoff.
+        // Never apply an observation to a changed attempt. A new overdue
+        // attempt can still ask for inspection on this pass.
+        if !observations.is_empty() {
+            watches = host.current_worker_watches()?;
+        }
+        if check_host(self.runtime, workspace, host)? != stamp {
+            return Err(invalid("supervisor execution host changed"));
+        }
+        let mut plan = SupervisionPlan::default();
+        for watch in watches.into_iter().filter(|w| w.dispatch.owner == resident) {
+            let id = watch.dispatch.id;
+            // A failed or inconclusive probe is not progress. Recheck after
+            // one acknowledgement interval, even if no new event arrives.
+            let retry = now.checked_add(watch.dispatch.limits.ack_ms.max(1));
+            let (observation, until) = match observations.remove(&id) {
+                Some((prior, result)) if prior == watch => match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        plan.arm(retry);
+                        plan.failures.push((id, error));
+                        continue;
+                    }
+                },
+                _ => (Observation::Unknown, None),
+            };
+            // A wait tied to a different process incarnation cannot defer
+            // inspection of this worker.
+            let (observation, until) = match observation {
+                Observation::Running(k) | Observation::Stopped(k) if k != watch.key => {
+                    (Observation::Unknown, None)
+                }
+                _ => (observation, until),
+            };
+            let mut status = watch.wake_status(now, observation, until);
+            if status.recommendation == Action::Inspect {
+                status.next_ms = retry;
+            }
+            plan.arm(status.next_ms);
+            if status.recommendation != Action::Wait {
+                plan.due.push(DueIntervention {
+                    watch,
+                    observation,
+                    status,
+                });
+            }
+        }
+        Ok(plan)
+    }
+}

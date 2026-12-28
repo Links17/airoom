@@ -318,6 +318,55 @@ async fn owner_changes_are_not_inferred_and_lost_results_remain_visible() {
     let trace = second.attempt_trace(p.id).unwrap().unwrap();
     let watch = a.host.watch_dispatch(&trace).unwrap();
     let late = watch.dispatch.ack_ms.unwrap() + watch.dispatch.limits.progress_ms + 1;
+    let early = second
+        .supervision_plan(&a.workspace, &a.host, owner.id, late - 1, |_| {
+            panic!("early inspection")
+        })
+        .unwrap();
+    assert_eq!(early.next_ms, Some(late));
+    assert!(early.due.is_empty() && early.failures.is_empty());
+    let unrelated = second
+        .supervision_plan(&a.workspace, &a.host, other.id, late, |_| {
+            panic!("wrong resident")
+        })
+        .unwrap();
+    assert_eq!(unrelated.next_ms, None);
+    assert!(unrelated.due.is_empty());
+    let reader = WorkspaceDb::goal_host_connection(
+        rt.goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap(),
+    );
+    assert!(second
+        .supervision_plan(&a.workspace, &reader, owner.id, late, |_| panic!(
+            "reader cannot inspect"
+        ))
+        .is_err());
+    let waiting = second
+        .supervision_plan(&a.workspace, &a.host, owner.id, late, |w| {
+            assert_eq!(w, &watch);
+            Ok((Seen::Running(w.key), Some(late + 100)))
+        })
+        .unwrap();
+    assert!(waiting.due.is_empty());
+    assert_eq!(waiting.next_ms, Some(late + 100));
+    let due = second
+        .supervision_plan(&a.workspace, &a.host, owner.id, late + 100, |w| {
+            Ok((Seen::Running(w.key), Some(late + 100)))
+        })
+        .unwrap();
+    assert_eq!(due.due.len(), 1);
+    assert_eq!(due.due[0].watch, watch);
+    assert_eq!(due.due[0].status.recommendation, Action::RequestStop);
+    assert!(futures::poll!(&mut execution).is_pending());
+    assert_eq!(a.host.watch_dispatch(&trace).unwrap(), watch);
+    let failed = second
+        .supervision_plan(&a.workspace, &a.host, owner.id, late, |_| {
+            Err(invalid("fixture inspection unavailable"))
+        })
+        .unwrap();
+    assert_eq!(failed.failures.len(), 1);
+    assert_eq!(failed.failures[0].0, watch.dispatch.id);
+    assert!(failed.due.is_empty());
     let on_time = watch.wake_status(late - 1, Seen::Unknown, None);
     assert!(!on_time.overdue);
     assert_eq!(on_time.next_ms, Some(late));
@@ -350,7 +399,16 @@ async fn owner_changes_are_not_inferred_and_lost_results_remain_visible() {
     a.host
         .record_worker_evidence(&trace, &"a".repeat(64))
         .unwrap();
+    let refreshed = second
+        .supervision_plan(&a.workspace, &a.host, owner.id, i64::MAX, |w| {
+            a.host.record_worker_evidence(&trace, &"b".repeat(64))?;
+            Ok((Seen::Running(w.key), None))
+        })
+        .unwrap();
+    assert_eq!(refreshed.due.len(), 1);
+    assert_eq!(refreshed.due[0].status.recommendation, Action::Inspect);
     let live = a.host.watch_dispatch(&trace).unwrap();
+    assert_eq!(refreshed.due[0].watch, live);
     assert_eq!(
         live.wake_status(live.dispatch.progress_ms.unwrap(), Seen::Unknown, None)
             .recommendation,
@@ -362,6 +420,16 @@ async fn owner_changes_are_not_inferred_and_lost_results_remain_visible() {
     let notice = recovered.wake_status(i64::MAX, Seen::Unknown, Some(i64::MAX));
     assert_eq!(notice.activity, Activity::RecoverResult);
     assert_eq!(notice.recommendation, Action::Redeliver);
+    let reopened = rt.goal_scheduler(budget()).unwrap();
+    let results = reopened
+        .supervision_plan(&a.workspace, &a.host, owner.id, i64::MAX, |_| {
+            panic!("must recover from the journal")
+        })
+        .unwrap();
+    assert_eq!(results.due.len(), 1);
+    assert_eq!(results.due[0].watch, recovered);
+    assert_eq!(results.due[0].status.recommendation, Action::Redeliver);
+    assert_eq!(a.host.watch_dispatch(&trace).unwrap(), recovered);
     assert!(second
         .queue_wake(&a.workspace, &a.host, &follow, "p", 104)
         .is_err());
@@ -645,4 +713,106 @@ async fn duplicate_notification_does_not_starve_an_overdue_timer() {
     assert_eq!(run.trigger, Trigger::Scheduled);
     assert_eq!(load(&a, &owner).cursor, 2);
     assert!(sched.entries().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn supervision_timer_parks_until_deadline_change_or_shutdown() {
+    use crate::runtime::scheduler::wake::SupervisionPlan;
+    let (tx, mut rx) = tokio::sync::watch::channel(());
+    let cancel = CancellationToken::new();
+    let plan = SupervisionPlan::default();
+    {
+        let mut parked = Box::pin(plan.wait_for_change(&mut rx, &cancel));
+        assert!(futures::poll!(&mut parked).is_pending());
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        assert!(parked.await);
+    }
+    let immediate = SupervisionPlan {
+        next_ms: Some(0),
+        ..Default::default()
+    };
+    assert!(immediate.wait_for_change(&mut rx, &cancel).await);
+    {
+        let distant = SupervisionPlan {
+            next_ms: Some(i64::MAX),
+            ..Default::default()
+        };
+        let stop = CancellationToken::new();
+        let mut sleeping = Box::pin(distant.wait_for_change(&mut rx, &stop));
+        assert!(futures::poll!(&mut sleeping).is_pending());
+        stop.cancel();
+        assert!(!sleeping.await);
+    }
+    drop(tx);
+    assert!(!plan.wait_for_change(&mut rx, &cancel).await);
+    cancel.cancel();
+    assert!(!immediate.wait_for_change(&mut rx, &cancel).await);
+}
+
+#[tokio::test]
+async fn supervision_retry_keeps_a_sibling_result_visible_without_starting_work() {
+    let (dir, rt) = setup();
+    let a = Project::open(&rt, dir.path(), "a");
+    let owner = resident(&a.host);
+    let policy = policy(&a, "p");
+    let cancel = CancellationToken::new();
+    let pending = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    let mut execution = Box::pin(a.host.dispatch_bug(
+        &a.goal,
+        task(&a, &owner, &policy).job,
+        &policy,
+        &pending,
+        &cancel,
+    ));
+    assert!(futures::poll!(&mut execution).is_pending());
+    let watch = a.host.current_worker_watches().unwrap().remove(0);
+    let sibling = a.host.create_goal(a.goal.spec.clone()).unwrap();
+    let done = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
+    done.0.notify_one();
+    let receipt = a
+        .host
+        .dispatch_bug(
+            &sibling,
+            task(&a, &owner, &policy).job,
+            &policy,
+            &done,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let recorded = a.host.watch_dispatch(receipt.attempt().trace_id()).unwrap();
+    let late = watch.next_ms.unwrap().max(recorded.next_ms.unwrap()) + 1;
+    let scheduler = rt.goal_scheduler(budget()).unwrap();
+    let plan = scheduler
+        .supervision_plan(&a.workspace, &a.host, owner.id, late, |w| {
+            assert_eq!(w, &watch);
+            Err(invalid("no local inspection available"))
+        })
+        .unwrap();
+    assert_eq!(plan.due.len(), 1);
+    assert_eq!(plan.due[0].watch, recorded);
+    assert_eq!(plan.due[0].status.recommendation, Action::Redeliver);
+    assert_eq!(plan.failures.len(), 1);
+    assert_eq!(plan.failures[0].0, watch.dispatch.id);
+    assert_eq!(plan.next_ms, Some(late + watch.dispatch.limits.ack_ms));
+    let unknown = scheduler
+        .supervision_plan(&a.workspace, &a.host, owner.id, late, |w| {
+            let mut old = w.key;
+            old.instance = Uuid::new_v4();
+            Ok((Seen::Running(old), Some(late + 1)))
+        })
+        .unwrap();
+    assert_eq!(unknown.due.len(), 2);
+    assert!(unknown
+        .due
+        .iter()
+        .any(|d| d.watch == watch && d.status.recommendation == Action::Inspect));
+    assert_eq!(unknown.next_ms, plan.next_ms);
+    assert!(unknown.due.iter().all(|d| d.observation == Seen::Unknown));
+    assert_eq!(pending.1.load(Ordering::SeqCst), 1);
+    assert_eq!(done.1.load(Ordering::SeqCst), 1);
+    assert!(futures::poll!(&mut execution).is_pending());
+    pending.0.notify_one();
+    execution.await.unwrap();
 }

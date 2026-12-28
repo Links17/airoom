@@ -79,6 +79,10 @@ mod delivery_tests;
 async fn delivery_lost_replies_reconcile_before_any_later_action() {
     run_cycle(&["41", "42"], false, true, "github-merge").await;
 }
+#[tokio::test]
+async fn backport_requires_target_checks_and_fresh_review() {
+    run_cycle(&["42"], false, false, "github-merge").await;
+}
 async fn cycle(values: &[&str], technical_pass: bool, in_room: bool) {
     run_cycle(values, technical_pass, in_room, "github-pr").await
 }
@@ -90,7 +94,8 @@ async fn run_cycle(values: &[&str], technical_pass: bool, in_room: bool, boundar
         git(&repo, &["commit", "-qam", "passes technical checks"]);
     }
     let mut spec = a.goal.spec.clone();
-    if in_room {
+    let release = !in_room && boundary == "github-merge";
+    if in_room || release {
         spec.delivery_boundary = boundary.into();
     }
     spec.allowed_scope = vec!["answer".into()];
@@ -134,6 +139,7 @@ async fn run_cycle(values: &[&str], technical_pass: bool, in_room: bool, boundar
         .goal_connection(&a.workspace, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .unwrap();
     let provider = GitProvider::new(&db, &repo, &pool);
+    let release = release.then(|| super::backport_tests::release(&mut s, &a, &repo, &provider));
     let worker = Worker(tokio::sync::Notify::new(), AtomicUsize::new(0));
     worker.0.notify_one();
     let mut units = jobs(1, Role::Worker);
@@ -390,6 +396,12 @@ async fn run_cycle(values: &[&str], technical_pass: bool, in_room: bool, boundar
             .collect();
         let review = a.host.review_resident_bug(&a.goal, &trace, &repo, &checks);
         let repair = a.host.repair_state(&a.goal.id, a.goal.revision, 1).unwrap();
+        if let Some((allow, r)) = &release {
+            assert!(report.ready_for_review());
+            review.unwrap();
+            delivery_tests::backport(&a, &b, &repo, allow, r);
+            return;
+        }
         if technical_pass {
             assert!(repair.is_none());
             assert!(review.is_err());

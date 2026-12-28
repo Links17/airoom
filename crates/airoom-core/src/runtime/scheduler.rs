@@ -2,6 +2,7 @@
 //! covers one attempt, including nested work and verification. Reservations
 //! survive dropped handles. Neither an elapsed timeout nor a failed probe is
 //! evidence that a process or mount has disappeared.
+mod backport;
 pub mod checkout;
 mod critique;
 pub use critique::CritiqueTask;
@@ -484,6 +485,7 @@ impl Scheduler<'_> {
         verifier::validate_result(host, p, &outcome)?;
         critique::validate_result(host, p, &outcome)?;
         repair::validate_result(&tx, host, p, &outcome)?;
+        backport::validate_result(host, p, &outcome)?;
         if let Some(trace) = ledger::trace(&tx, p.id)? {
             let attempt = host
                 .goal_attempts(&p.job.goal, p.job.revision)?

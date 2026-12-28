@@ -483,4 +483,5 @@ fn receipt_requires_current_invocation_and_settled_ticket_after_export() {
         .verified_candidate(&a.workspace, &a.host, &retry, &repo)
         .is_err());
 }
+mod backport_tests;
 mod critique;

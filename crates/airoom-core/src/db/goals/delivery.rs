@@ -1,5 +1,6 @@
 //! Local eligibility and a receipt-backed delivery adapter boundary.
 //! The host supplies current platform facts. No implicit network client.
+pub mod backports;
 mod drive;
 mod journal;
 use super::{
@@ -9,7 +10,10 @@ use super::{
 };
 use crate::error::{AiRoomError, Result};
 pub use drive::{Finding, GitHub, Progress};
-pub(super) use journal::migrate;
+pub(super) fn migrate(db: &rusqlite::Connection) -> Result<()> {
+    journal::migrate(db)?;
+    backports::migrate(db)
+}
 pub use journal::{Feedback, FeedbackRoute, Operation, Pin, Receipt, Recorded, ResultKind};
 use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};

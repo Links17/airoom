@@ -2,6 +2,7 @@ pub mod attempts;
 pub mod decisions;
 pub mod leases;
 pub mod plan;
+pub mod progress;
 pub mod recovery;
 pub mod repair;
 pub mod repair_store;
